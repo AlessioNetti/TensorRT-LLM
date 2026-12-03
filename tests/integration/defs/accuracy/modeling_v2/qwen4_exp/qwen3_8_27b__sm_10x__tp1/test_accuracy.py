@@ -17,12 +17,12 @@ class TestQwen3827BTp1(LlmapiAccuracyTestHarness):
     MODEL_PATH = f"{llm_models_root()}/Qwen3.8-27B-NVFP4"
 
     def test_nvfp4_gsm8k(self) -> None:
-        """Use the existing model accuracy reference, with V2 routing required."""
+        """Exercise the 64-row decode fusion against the existing accuracy reference."""
         with LLM(
             self.MODEL_PATH,
             modeling_v2="require",
             disable_mm_encoder=True,
-            max_batch_size=16,
+            max_batch_size=64,
             max_seq_len=8192,
             max_num_tokens=1024,
             enable_chunked_prefill=True,

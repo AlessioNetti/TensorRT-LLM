@@ -63,6 +63,7 @@ class Projection(nn.Module):
         self.fp8_dispatcher = None
         self.small_n_decode = False
         self.fp32_decode_output = False
+        self.fp8_output_gemv = False
         algos = tuple(
             getattr(quant_configs.get(name), "quant_algo", default_algo) for name in names
         )
@@ -109,6 +110,8 @@ class Projection(nn.Module):
             self.weight_scale_2 = nn.Parameter(
                 torch.empty(1, dtype=torch.float32), requires_grad=False
             )
+        self.register_buffer("swiglu_weight", None, persistent=False)
+        self.register_buffer("swiglu_scale", None, persistent=False)
         self.register_buffer("alpha", None, persistent=False)
         self.register_buffer("quant_scale", None, persistent=False)
 
@@ -142,6 +145,10 @@ class Projection(nn.Module):
             self.weight.data.copy_(torch.cat(codes))
             self.weight_scale.data.copy_(common)
             self.input_scale.data.copy_(torch.stack(inputs).amax().reshape(1))
+            self.fp8_output_gemv = (self.out_features, self.columns) == (
+                5120,
+                6144,
+            ) and torch.cuda.get_device_capability(device) == (10, 0)
         elif self.algo == QuantAlgo.NVFP4:
             inputs = [read(name + ".input_scale").float().reshape(1) for name in self.names]
             globals_ = [read(name + ".weight_scale_2").float().reshape(1) for name in self.names]
@@ -156,6 +163,25 @@ class Projection(nn.Module):
                 torch.cat(scales).to(torch.float8_e4m3fn).view(torch.uint8)
             )
             self.weight_scale = nn.Parameter(swizzled, requires_grad=False)
+            if (self.out_features, self.columns) == (34816, 5120) and (
+                torch.cuda.get_device_capability(device) == (10, 0)
+            ):
+                half = self.out_features // 2
+                order = (
+                    torch.cat(
+                        (
+                            torch.arange(half, 2 * half, device=device),
+                            torch.arange(half, device=device),
+                        )
+                    )
+                    .view(2, self.out_features // 128, 64)
+                    .transpose(0, 1)
+                    .contiguous()
+                    .view(-1)
+                )
+                self.swiglu_weight = self.weight[order].contiguous()
+                paired_scales = torch.cat(scales)[order].to(torch.float8_e4m3fn).view(torch.uint8)
+                self.swiglu_scale = torch.ops.trtllm.block_scale_interleave(paired_scales)
             self.input_scale.data.copy_(inputs[0])
             self.weight_scale_2.data.copy_(globals_[0])
             self.quant_scale = inputs[0].reciprocal()
@@ -208,6 +234,14 @@ class Projection(nn.Module):
         if isinstance(x, tuple):
             raise TypeError("Only an NVFP4 projection accepts packed input")
         if self.algo == QuantAlgo.FP8:
+            if self.fp8_output_gemv and x.shape[0] == 1:
+                if x.dtype != torch.float8_e4m3fn:
+                    x, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(
+                        x, self.input_scale
+                    )
+                return torch.ops.trtllm.cuda_scaled_mm(
+                    x, self.weight.t(), self.input_scale, self.weight_scale, None, torch.bfloat16
+                )
             if self.fp8_dispatcher is not None and x.shape[0] <= 32:
                 result = self.fp8_dispatcher.apply_fp8(
                     x, self.weight, self.weight_scale, self.input_scale, torch.bfloat16

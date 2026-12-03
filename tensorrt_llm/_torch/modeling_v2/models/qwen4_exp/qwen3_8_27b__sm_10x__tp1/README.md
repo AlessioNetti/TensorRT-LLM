@@ -15,16 +15,26 @@ The mixed FP8/BF16 projection runs in one warp-MMA launch when that tactic wins;
 otherwise qkv/z and a/b run separately, retaining the BF16 a/b operands without
 an output concatenation. GDN prefill uses the family's fused convolution and
 preprocessing followed by an indexed FlashInfer scan. BF16-state decode uses
-FlashInfer's public GDN implementation; FP32 state uses the family recurrence.
+FlashInfer's public GDN implementation, which JITs its own CuTe-DSL kernel;
+FP32 state uses the family recurrence.
 GDN retains the checkpoint's SiLU gate. The existing gated norm produces FP8
 directly for the output projection.
 
 The dense MLP concatenates gate/up projections. Native NVFP4 execution fuses
 post-attention residual addition, norm and input quantization, then fuses
-SwiGLU and down-projection input quantization. The quantized LM head is retained.
+SwiGLU and down-projection input quantization. For 33–64 rows on SM100, the native FC1 + SwiGLU + FP4-output fusion bypasses
+the intermediate BF16 gate/up tensor and separate activation launch. Its
+interleaved up/gate weights and scales are prepared at load time; the original
+operands remain available for other row counts. The partial-row specialization
+calls the native runner with a fixed single-CTA tactic rather than enabling
+small-row tactics in the shared dispatcher. Those additional buffers total
+about 6 GiB for this model. The native epilogue changes intermediate rounding,
+so accuracy qualification uses batch 64 to exercise the fused path.
+The quantized LM head is retained.
 Full attention fuses interleaved Q/gate unpacking, Gemma QK norm and partial
 RoPE. A second fusion combines sigmoid gating and FP8 output quantization.
-Padded forwards retain the original path. Both use the existing runtime
+Single-row FP8 output projections of shape 5120 x 6144 use the existing
+CUDA-core GEMV on SM100. Padded forwards retain the original path. Both use the existing runtime
 attention backend. Backend selection, including
 FlashInfer TRTLLM-gen, follows the normal runtime capabilities.
 
@@ -75,38 +85,68 @@ The matching integration accuracy test runs the existing GSM8K reference.
 
 ## Qualification and retained results
 
-The retained implementation is `04_runtime_overlap`. It keeps FlashInfer GDN,
-the projection and attention fusions, and the SM100 NVFP4 changes described
-above. BF16 gating projections use the existing small-batch GEMM dispatcher.
-Convolution runs before waiting for a/b, and the executor loop uses its
-execution stream to avoid two cross-stream waits per forward.
+The retained latency iteration is `11_fp8_output_gemv`, based on the earlier
+`04_runtime_overlap` version. It adds the native NVFP4 FC1 fusion for 33–64 rows
+and the single-row FP8 output GEMV. Auxiliary projections still overlap qkv/z;
+convolution runs before their join, and the executor loop uses its execution
+stream. Other admitted GPU architectures require separate qualification.
 
-On the B200, using the supplied NVFP4 checkpoint and ISL 100 / OSL 600 dataset:
+On the B200, using the supplied checkpoint and ISL 100 / OSL 600 dataset:
 
-| Concurrency | Reference median | Retained median | Reduction |
-|---|---:|---:|---:|
-| 1 | 3042.08 ms | 2893.49 ms | 4.88% |
-| 16 | 3570.11 ms | 3353.68 ms | 6.06% |
-| 64 | 4703.62 ms | 4552.37 ms | 3.22% |
+| Concurrency | Original reference | Previous V2 | Retained V2 | Reduction vs reference |
+|---|---:|---:|---:|---:|
+| 1 | 3042.08 ms | 2893.49 ms | 2872.68 ms | 5.57% |
+| 16 | 3570.11 ms | 3353.68 ms | 3348.96 ms | 6.19% |
+| 64 | 4703.62 ms | 4552.37 ms | 4495.00 ms | 4.44% |
 
-The checkpoint's attention projections remain FP8, its small a/b projections
-BF16, and its MLP and LM head NVFP4. No checkpoint quantization was changed.
-Focused validation covers 42 cases, including state updates, serial/parallel
-agreement, CUDA graph replay, projection packing, and routing. Full GSM8K has
-not been rerun for the retained optimizations; none reached the requested 10%
-latency threshold. Other GPU architectures require separate qualification.
+A fresh unchanged V2 control on this allocation measured 2889.98, 3356.38 and
+4576.71 ms respectively. The retained version improves those medians by 0.60%,
+0.22% and 1.79%. These are individual controlled sweeps; the smallest changes
+should be interpreted in the context of run-to-run variation.
 
-The separate z-projection scheduling trial regressed C1 to 2950.54 ms and was
-reverted. The optimization session is stopped. Local reports, source snapshots
-and exact benchmark commands are under `tmp/qwen27b-loop/04_runtime_overlap/`;
-`tmp/qwen27b-loop/FINAL.json` records the retained result.
+All 45 focused routing/component checks passed on the retained source.
+Full GSM8K at maximum batch 64 scored **89.8787%** mean accuracy
+(strict 89.4617%, flexible 90.2957%) over all 1,319 examples, versus
+90.068% reference. The 0.1893-percentage-point difference passes
+the 0.5-point bound. The accuracy test passed on the exact benchmarked product
+source. The evaluation-only reporting dependency failure from the first
+attempt was fixed before this successful run; both logs are preserved.
 
-Run the existing accuracy test with the evaluation dependencies installed:
+The checkpoint is unchanged: attention/GDN projections remain FP8, small a/b
+projections BF16, and MLP/LM head NVFP4. The 10% latency stopping threshold was
+not reached. Optimization and GPU validation have stopped at the user's request
+for review. The user will provide the next checkpoint.
+
+Fresh C1/C64 Nsight Systems captures each cover less than four seconds. Both
+confirm batched FlashInfer BF16-state GDN decode and actual auxiliary-projection
+overlap. Middle-window kernel busy time is about 96% and 95%; H2D copies are
+negligible. C64 uses FlashInfer's wider GDN kernel, averaging about 30.7 us
+versus 2.9 us at C1. This is not a per-request launch loop.
+
+The narrow BF16 projection trial, prepared-weight FlashInfer FP8 backend and
+alternative FP8 backend race were rejected. The PR #21207 prefill helper passed
+correctness checks but regressed C16 (3357.98 vs 3348.96 ms), so V2 keeps its
+existing CuTe prefill helper. PR #21209's decode fusion is already provided by
+`gemma_norm_dual`; larger prefill batches still use separate normalization and
+FP8 quantization. PR #22596 changes Mamba2, while this GDN path already passes
+strided decode views directly. The separate z-projection trial from the prior
+session also remains reverted.
+
+Local artifacts are under `tmp/qwen27b-loop/`: `06_fresh_profile/` contains both
+traces and analysis, `11_fp8_output_gemv/` contains the retained source hashes,
+commands and performance reports, and `qualification/` contains the focused
+checks, GSM8K logs and `review.json`. The root `FINAL.json` records the latest
+handoff. Generated artifacts are not required to import the model.
+
+Run the accuracy test with the evaluation dependencies installed:
 
 ```bash
 LLM_MODELS_ROOT=/path/to/models python -m pytest -s -q \
   tests/integration/defs/accuracy/modeling_v2/qwen4_exp/qwen3_8_27b__sm_10x__tp1/test_accuracy.py
 ```
 
-That test evaluates all 1,319 GSM8K examples and requires the score to remain
-within 0.5 percentage points of the existing model reference.
+That test evaluates all 1,319 GSM8K examples at maximum batch 64 and requires
+the mean score to remain within 0.5 percentage points of the existing reference.
+The opt-in model still requires NVFP4 groups of 16 and matching global scales
+for lossless projection concatenation. A different checkpoint needs fresh
+loading, accuracy and performance qualification.

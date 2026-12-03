@@ -150,6 +150,29 @@ class DenseBlock(nn.Module):
             self.kv_orig_quant = self.kv_quant_orig.reciprocal()
 
     def mlp(self, x: torch.Tensor | tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        if (
+            isinstance(x, tuple)
+            and self.gate_up.swiglu_weight is not None
+            and 32 < x[0].shape[0] <= 64
+            and self.down.algo == QuantAlgo.NVFP4
+        ):
+            from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
+                CuteDSLNVFP4SwigluFP4OutBlackwellRunner,
+            )
+
+            runner = CuteDSLNVFP4SwigluFP4OutBlackwellRunner()
+            packed = runner(
+                [
+                    x[0].view(torch.uint8),
+                    self.gate_up.swiglu_weight,
+                    x[1].view(torch.uint8),
+                    self.gate_up.swiglu_scale,
+                    self.gate_up.alpha,
+                    self.down.quant_scale,
+                ],
+                tactic=((128, 256), (1, 1), False),
+            )
+            return self.down(packed)
         gate_up = self.gate_up(x)
         if self.down.algo == QuantAlgo.NVFP4:
             packed = torch.ops.trtllm.swiglu_nvfp4_quantize(gate_up, self.down.quant_scale)

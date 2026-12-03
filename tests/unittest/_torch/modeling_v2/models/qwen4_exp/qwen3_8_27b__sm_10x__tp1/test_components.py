@@ -357,3 +357,105 @@ def test_nvfp4_decode_split_down(rows: int) -> None:
     for _ in range(2):
         graph.replay()
         torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-4)
+
+
+@pytest.mark.parametrize("rows", [33, 64])
+@torch.inference_mode()
+def test_nvfp4_fused_decode_mlp(rows: int) -> None:
+    """The native FC1 fusion handles paired scales, partial rows and graph replay."""
+    from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
+    from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_27b__sm_10x__tp1.modeling import (
+        DenseBlock,
+    )
+
+    class PackedDown(torch.nn.Module):
+        algo = QuantAlgo.NVFP4
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.quant_scale = torch.tensor([100.0], device="cuda")
+
+        def forward(self, value):
+            return value
+
+    torch.manual_seed(129)
+    n, k = 34816, 5120
+    names = ("mlp.gate_proj", "mlp.up_proj")
+    projection = Projection(names, (n // 2, n // 2), k, {}, QuantAlgo.NVFP4).cuda()
+    weight = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, device="cuda")
+    scale = (torch.rand(n, k // 16, device="cuda") * 1.75 + 0.25).to(torch.float8_e4m3fn)
+    source = {}
+    for index, name in enumerate(names):
+        source[name + ".weight"] = weight[index * n // 2 : (index + 1) * n // 2]
+        source[name + ".weight_scale"] = scale[index * n // 2 : (index + 1) * n // 2]
+        source[name + ".input_scale"] = torch.tensor([0.1], device="cuda")
+        source[name + ".weight_scale_2"] = torch.tensor([0.01], device="cuda")
+    projection.load(source, set())
+    block = DenseBlock.__new__(DenseBlock)
+    torch.nn.Module.__init__(block)
+    block.gate_up, block.down = projection, PackedDown()
+    assert projection.swiglu_weight is not None
+    data = torch.randint(0, 256, (rows, k // 2), dtype=torch.uint8, device="cuda")
+    raw_scale = (torch.rand(128, k // 16, device="cuda") * 1.75 + 0.25).to(torch.float8_e4m3fn)
+    packed_scale = torch.ops.trtllm.block_scale_interleave(raw_scale.view(torch.uint8))
+    block.mlp((data, packed_scale))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = block.mlp((data, packed_scale))
+    b = nvfp4_gemm._dequantize(projection.weight, projection.weight_scale)
+    for _ in range(2):
+        data.random_(0, 256)
+        graph.replay()
+        unfused = torch.ops.trtllm.swiglu_nvfp4_quantize(
+            projection((data, packed_scale)), block.down.quant_scale
+        )
+        with true_fp32_matmul():
+            projected = nvfp4_gemm._dequantize(data, packed_scale) @ b.T * projection.alpha
+        reference = torch.nn.functional.silu(projected[:, : n // 2]) * projected[:, n // 2 :]
+
+        def relative_error(pair):
+            decoded = nvfp4_gemm._dequantize(pair[0].view(torch.uint8), pair[1].view(torch.uint8))
+            decoded = decoded / block.down.quant_scale
+            return (decoded - reference).square().mean().sqrt() / reference.square().mean().sqrt()
+
+        fused_error, unfused_error = relative_error(actual), relative_error(unfused)
+        assert fused_error < 0.12
+        assert fused_error <= unfused_error * 1.02
+
+
+@torch.inference_mode()
+def test_fp8_decode_output_gemv() -> None:
+    """The CUDA-core GEMV preserves FP8 projection scales across graph replays."""
+    from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
+
+    torch.manual_seed(130)
+    name = "linear_attn.out_proj"
+    projection = Projection((name,), (5120,), 6144, {}, QuantAlgo.FP8).cuda()
+    source = {
+        name + ".weight": (torch.randn(5120, 6144, device="cuda") * 0.2).to(torch.float8_e4m3fn),
+        name + ".weight_scale": torch.tensor([0.05], device="cuda"),
+        name + ".input_scale": torch.tensor([0.1], device="cuda"),
+    }
+    projection.load(source, set())
+    assert projection.fp8_output_gemv
+    x = torch.randn(1, 6144, device="cuda", dtype=torch.bfloat16) * 0.2
+    q = (x.float() / projection.input_scale).clamp(-448, 448).to(torch.float8_e4m3fn)
+    actual_bf16 = projection(x)
+    projection(q)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = projection(q)
+    for iteration in range(2):
+        if iteration:
+            q.copy_((torch.randn_like(x).float() * 2).to(torch.float8_e4m3fn))
+        graph.replay()
+        with true_fp32_matmul():
+            expected = (
+                (q.float() @ projection.weight.float().T)
+                * projection.input_scale
+                * projection.weight_scale
+            ).bfloat16()
+        torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.0001)
+        if not iteration:
+            torch.testing.assert_close(actual_bf16, expected, rtol=0.01, atol=0.0001)
