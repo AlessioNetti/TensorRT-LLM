@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Routing for Qwen4ExpForConditionalGeneration.
+"""Routing for Qwen4Exp and the dense Qwen3.8-27B text decoder.
+
+The dense model has its own opt-in TP1 route on SM100/103/107. Its exact
+geometry and execution contract are checked independently of the MoE layouts.
 
 On the GPUs in `archs.SERVED`, Qwen3.8-Flash-Next-NVFP4 lands on
 `qwen3_8_flash_next_nvfp4__sm_10x__default` and Qwen3.8-Flash-Next-FP8 (FP8_BLOCK_SCALES) on
@@ -37,6 +40,96 @@ _LAYOUTS = {
     (4, False, 1, 4): "tep4",
     (4, True, 1, 4): "dep4",
 }
+
+
+@routes("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM")
+def route_dense_27b(
+    model_config: ModelConfig, llm_args: TorchLlmArgs, compute_capability: Tuple[int, int]
+) -> type:
+    """Opt-in TP1 text-only benchmark implementation for the dense 27B checkpoint."""
+    cfg = model_config.pretrained_config
+    text = getattr(cfg, "text_config", cfg)
+    mapping = model_config.mapping
+    expected = dict(
+        num_hidden_layers=64,
+        hidden_size=5120,
+        intermediate_size=17408,
+        num_attention_heads=24,
+        num_key_value_heads=4,
+        head_dim=256,
+        linear_num_key_heads=16,
+        linear_num_value_heads=48,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+        vocab_size=248320,
+    )
+    mismatch = {
+        key: getattr(text, key, None)
+        for key, value in expected.items()
+        if getattr(text, key, None) != value
+    }
+    if mismatch or getattr(text, "num_experts", 0) not in (None, 0):
+        raise NoTarget(f"dense 27B shape required; mismatched fields {mismatch}")
+    if compute_capability not in ((10, 0), (10, 3), (10, 7)):
+        raise NoTarget("dense 27B prototype requires SM100/103/107")
+    if (
+        mapping.world_size != 1
+        or mapping.pp_size != 1
+        or mapping.cp_size != 1
+        or mapping.enable_attention_dp
+    ):
+        raise NoTarget("dense 27B prototype requires TP1/PP1/CP1 without attention DP")
+    if model_config.spec_config is not None or model_config.lora_config is not None:
+        raise NoTarget("dense 27B prototype has no speculative or LoRA forward")
+    if not llm_args.disable_mm_encoder:
+        raise NoTarget("dense 27B prototype is text-only; set disable_mm_encoder=true")
+    if llm_args.attn_backend != "TRTLLM" or llm_args.torch_compile_config is not None:
+        raise NoTarget("dense 27B prototype uses eager native TRTLLM attention and CUDA graphs")
+    if (
+        getattr(llm_args, "dtype", "auto") not in ("auto", "bfloat16")
+        or getattr(model_config, "lm_head_output_dtype", None) is not None
+    ):
+        raise NoTarget("dense 27B prototype uses BF16 activations and logits")
+    if llm_args.kv_cache_config.enable_block_reuse:
+        raise NoTarget("dense 27B prototype does not implement prefix-state snapshots")
+    expected_layers = ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(64)]
+    if list(getattr(text, "layer_types", ())) != expected_layers or getattr(
+        text, "tie_word_embeddings", False
+    ):
+        raise NoTarget(
+            "dense 27B prototype requires the published hybrid layout and untied embeddings"
+        )
+    rope = getattr(text, "rope_parameters", None) or getattr(text, "rope_scaling", None) or {}
+    theta = rope.get("rope_theta", getattr(text, "rope_theta", None))
+    partial = rope.get("partial_rotary_factor", getattr(text, "partial_rotary_factor", None))
+    if (
+        theta != 10000000.0
+        or partial != 0.25
+        or rope.get("rope_type", "default") != "default"
+        or getattr(text, "output_gate_type", "swish") != "swish"
+        or getattr(text, "hidden_act", None) != "silu"
+        or not getattr(text, "attn_output_gate", True)
+    ):
+        raise NoTarget(
+            "dense 27B prototype requires default partial RoPE, SiLU GDN and gated full attention"
+        )
+    if model_config.quant_config.kv_cache_quant_algo not in (None, QuantAlgo.FP8):
+        raise NoTarget("dense 27B prototype supports BF16 or FP8 KV cache")
+    supported = (None, QuantAlgo.FP8, QuantAlgo.NVFP4, QuantAlgo.FP8_BLOCK_SCALES)
+    global_algo = model_config.quant_config.quant_algo
+    if global_algo not in supported + (QuantAlgo.MIXED_PRECISION,):
+        raise NoTarget(f"dense 27B prototype does not implement {global_algo}")
+    if global_algo == QuantAlgo.NVFP4 and model_config.quant_config.group_size != 16:
+        raise NoTarget("dense 27B prototype requires NVFP4 groups of 16")
+    for entry in (model_config.quant_config_dict or {}).values():
+        if entry.quant_algo not in supported:
+            raise NoTarget(f"dense 27B prototype does not implement {entry.quant_algo}")
+        if entry.quant_algo == QuantAlgo.NVFP4 and entry.group_size != 16:
+            raise NoTarget("dense 27B prototype requires NVFP4 groups of 16")
+    from .qwen3_8_27b__sm_10x__tp1.modeling import ModelingV2Qwen3827BSm10xTp1
+
+    return ModelingV2Qwen3827BSm10xTp1
 
 
 def layout(mapping: Mapping) -> Optional[str]:

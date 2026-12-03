@@ -1,5 +1,8 @@
 # disagg multi-node
 
+# Opt-in dense Qwen TP1 whole-model accuracy (one GPU of the allocated node).
+accuracy/modeling_v2/qwen4_exp/qwen3_8_27b__sm_10x__tp1/test_accuracy.py
+
 # GB200 GPT-OSS-120B
 perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb200_gpt-oss-120b-fp4_8k1k_con1024_ctx1_tp1_gen1_tp4_eplb0_mtp0_ccb-NIXL]
 perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb200_gpt-oss-120b-fp4_8k1k_con128_ctx1_tp1_gen1_tp4_eplb0_mtp0_ccb-NIXL]
