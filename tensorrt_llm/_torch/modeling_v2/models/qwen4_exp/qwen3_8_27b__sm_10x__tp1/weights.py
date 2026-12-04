@@ -40,9 +40,16 @@ def projection_for(
     quant = config.quant_config
     default = quant.quant_algo if quant.quant_algo != QuantAlgo.MIXED_PRECISION else None
     for name in names:
-        if quant.is_module_excluded_from_quantization(
-            name
-        ) or quant.is_module_excluded_from_quantization(name.replace(PREFIX, "model.")):
+        runtime_name = name.replace(PREFIX, "model.")
+        aliases = {name, runtime_name, runtime_name.replace(".mlp.", ".mlp.mlp.")}
+        # The Qwen wrapper normalizes exclusions before selecting this target.
+        # Its fused A/B name applies to both checkpoint operands here. Packed
+        # QKV/Z exclusions also encode a TP loading fallback; those operands
+        # retain their checkpoint names on this TP1 path.
+        stem, _, projection = runtime_name.rpartition(".")
+        if projection in ("in_proj_a", "in_proj_b"):
+            aliases.add(stem + ".in_proj_ba")
+        if any(quant.is_module_excluded_from_quantization(alias) for alias in aliases):
             configs[name] = QuantConfig()
     return Projection(
         names, rows, columns, configs, default, preserve_fp8_scales=preserve_fp8_scales

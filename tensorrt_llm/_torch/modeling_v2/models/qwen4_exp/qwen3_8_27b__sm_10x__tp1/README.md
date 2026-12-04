@@ -38,8 +38,9 @@ CUDA-core GEMV on SM100. Padded forwards retain the original path. Both use the 
 attention backend. Backend selection, including
 FlashInfer TRTLLM-gen, follows the normal runtime capabilities.
 
-Only BF16-activation text inference is admitted, without speculative decoding,
-LoRA or prefix block reuse. The checkpoint must have the exact admitted geometry, RoPE and
+Only BF16-activation text inference is admitted, with ordinary decoding or
+one-engine DFlash2 using a standalone drafter checkpoint, without LoRA or prefix
+block reuse. The checkpoint must have the exact admitted geometry, RoPE and
 gating. Projection operands support BF16, per-tensor FP8, block FP8 and NVFP4;
 NVFP4 concatenation uses identical global scales and preserves the packed
 codes and block scales. When NVFP4 input/global weight scales differ, the
@@ -49,11 +50,61 @@ Each operand retains its own activation quantization and weight scales.
 FP8 concatenation uses the built-in mapper's common weight scale convention,
 except for GDN A/B: differing scales keep those sensitive controls independent
 to avoid additional weight rounding. BF16 A/B retain the original fused path.
+Global block-FP8 checkpoints honor the family's normalized A/B exclusions and
+load TP1 QKV/Z in their checkpoint block-FP8 format.
 FP8 KV-cache calibration accepts both the legacy shared scale and ModelOpt's
 `k_proj.k_scale` / `v_proj.v_scale` pair. The shared-scale attention backend
 uses their maximum for both K and V; missing pairs or invalid scales are rejected.
 End-to-end qualification must be repeated for each
 checkpoint/precision and GPU architecture being benchmarked.
+
+### DFlash2
+
+The target retains its own FP8 or NVFP4 projection operands. The drafter loads
+its own config and weights and shares the target's embedding and quantized LM
+head through the existing one-engine DFlash worker. Target capture taps fold
+the post-MLP residual before the next layer's normalization. GDN uses the
+family's multi-token verification, convolution history and accepted-prefix
+state recovery, including its selected replay implementation. Ordinary decoding
+continues to use this target's specialized one-token GDN path.
+
+Add the existing speculative configuration to the serving/benchmark YAML:
+
+```yaml
+speculative_config:
+  decoding_type: DFlash
+  speculative_model: /path/to/Qwen3.8-27B-DFlash2
+  max_draft_len: 7
+  attention_backend: VANILLA
+```
+
+The example drafter has block size 8; use the checkpoint's block size minus one
+for `max_draft_len`. Capture layers and DFlash2 identification come from its
+config. Reserve at least `max_batch_size * (max_draft_len + 1)` target tokens
+in `max_num_tokens`. Native MTP, bundled drafter tensors and separate-engine drafting are
+not implemented by this target. Keep the drafter's config/quantization intact;
+it does not inherit the target's NVFP4/FP8 weight recipe.
+
+For a bounded check, add `--drafter /path/to/Qwen3.8-27B-DFlash2` to `validate.py`
+below. Repeat with `--implementation off` for the V1 DFlash2 target and without
+`--drafter` for ordinary decoding. `--ssm-dtype float32` selects the other
+supported recurrent-state precision. `--chat-template` applies the chat format
+with thinking disabled; use the same flag on comparisons. The JSON includes
+speculative iteration statistics and mean acceptance length.
+The component tests cover block verification,
+different rejection boundaries, slot indirection and subsequent CUDA-graph
+execution with per-tensor FP8, block FP8 and NVFP4 output projections and
+BF16/FP32 recurrent state. These small state tests run under the existing B200
+unit-test directory entry. Full-model acceptance and accuracy must be qualified
+for each target/drafter checkpoint pair.
+
+B200 qualification: 72 routing/component tests passed. With four raw prompts,
+32 generated tokens and batch size 2, block-FP8 DFlash2 matched ordinary V2
+decoding token for token. NVFP4 DFlash2 matched V1 DFlash2 on all four prompts;
+it matched ordinary V2 on two of four. An additional NVFP4 run with FP32
+recurrent state reached the configured 64-token sequence limit successfully.
+DFlash2 has not yet been qualified on full GSM8K or benchmark latency sweeps;
+the retained accuracy and performance results below describe ordinary decoding.
 
 ## Running
 

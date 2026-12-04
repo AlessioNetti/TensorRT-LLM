@@ -13,6 +13,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_27b__sm_10x__tp1.w
     projection_for,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.routing import route_dense_27b
+from tensorrt_llm.llmapi import DFlashDecodingConfig
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -63,6 +64,27 @@ def test_dense_route(capability: tuple[int, int]) -> None:
     assert target.__name__ == "ModelingV2Qwen3827BSm10xTp1"
 
 
+@pytest.mark.parametrize("algo", [QuantAlgo.FP8, QuantAlgo.NVFP4])
+def test_dense_dflash2_route(algo: QuantAlgo) -> None:
+    config, args = _deployment()
+    config.quant_config.quant_algo = algo
+    config.quant_config.group_size = 16
+    config.spec_config = DFlashDecodingConfig(
+        max_draft_len=7, target_layer_ids=[5, 19, 33, 47, 61], spec_dec_variant=2
+    )
+    assert route_dense_27b(config, args, (10, 0)).__name__ == "ModelingV2Qwen3827BSm10xTp1"
+
+
+@pytest.mark.parametrize("variant,layers", [(1, [5]), (2, None), (2, [-1]), (2, [64])])
+def test_dense_refuses_invalid_dflash2_taps(variant: int, layers: list[int] | None) -> None:
+    config, args = _deployment()
+    config.spec_config = DFlashDecodingConfig(
+        max_draft_len=7, target_layer_ids=layers, spec_dec_variant=variant
+    )
+    with pytest.raises(NoTarget, match="DFlash2"):
+        route_dense_27b(config, args, (10, 0))
+
+
 @pytest.mark.parametrize(
     "change", ["shape", "parallel", "speculation", "vision", "rope", "gate", "kv", "dtype", "group"]
 )
@@ -103,6 +125,50 @@ def test_projection_global_quantization_and_exclusion(excluded: bool) -> None:
     )
     head = projection_for(config, ("lm_head",), (128,), 128)
     assert head.algo == (None if excluded else QuantAlgo.FP8)
+
+
+@pytest.mark.parametrize(
+    "checkpoint_name,exclusion",
+    [
+        ("linear_attn.in_proj_a", "model.layers.0.linear_attn.in_proj_ba*"),
+        ("linear_attn.in_proj_b", "model.layers.0.linear_attn.in_proj_ba*"),
+        ("mlp.gate_proj", "model.layers.0.mlp.mlp.gate_proj"),
+    ],
+)
+def test_projection_normalized_exclusions(checkpoint_name: str, exclusion: str) -> None:
+    """Global block FP8 must preserve the wrapper's fused BF16 exclusions."""
+    config = SimpleNamespace(
+        quant_config=QuantConfig(
+            quant_algo=QuantAlgo.FP8_BLOCK_SCALES, exclude_modules=[exclusion]
+        ),
+        quant_config_dict={},
+    )
+    projection = projection_for(
+        config, ("model.language_model.layers.0." + checkpoint_name,), (128,), 128
+    )
+    assert projection.algo is None
+    assert projection.weight.dtype == torch.bfloat16
+    control = projection_for(
+        config, ("model.language_model.layers.1." + checkpoint_name,), (128,), 128
+    )
+    assert control.algo == QuantAlgo.FP8_BLOCK_SCALES
+
+
+@pytest.mark.parametrize("projection_name", ["in_proj_qkv", "in_proj_z"])
+def test_projection_retains_native_block_fp8_qkv(projection_name: str) -> None:
+    """The family's packed-TP fallback does not dequantize native TP1 operands."""
+    config = SimpleNamespace(
+        quant_config=QuantConfig(
+            quant_algo=QuantAlgo.FP8_BLOCK_SCALES,
+            exclude_modules=["model.layers.0.linear_attn.in_proj_qkvz"],
+        ),
+        quant_config_dict={},
+    )
+    projection = projection_for(
+        config, ("model.language_model.layers.0.linear_attn." + projection_name,), (128,), 128
+    )
+    assert projection.algo == QuantAlgo.FP8_BLOCK_SCALES
+    assert projection.weight.dtype == torch.float8_e4m3fn
 
 
 @pytest.mark.parametrize("layout", ["absent", "legacy", "separate", "both"])

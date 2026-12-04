@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional, Tuple
 
-from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+from tensorrt_llm.llmapi.llm_args import DFlashDecodingConfig, MTPDecodingConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, routes
@@ -80,8 +80,18 @@ def route_dense_27b(
         or mapping.enable_attention_dp
     ):
         raise NoTarget("dense 27B prototype requires TP1/PP1/CP1 without attention DP")
-    if model_config.spec_config is not None or model_config.lora_config is not None:
-        raise NoTarget("dense 27B prototype has no speculative or LoRA forward")
+    if model_config.lora_config is not None:
+        raise NoTarget("dense 27B prototype has no LoRA forward")
+    spec = model_config.spec_config
+    if spec is not None:
+        if not isinstance(spec, DFlashDecodingConfig):
+            raise NoTarget("dense 27B prototype supports DFlash2 or no speculative decoding")
+        if spec.spec_dec_variant != 2 or not spec.target_layer_ids:
+            raise NoTarget(
+                "dense 27B DFlash2 requires a resolved drafter config with capture layers"
+            )
+        if any(index < 0 or index >= text.num_hidden_layers for index in spec.target_layer_ids):
+            raise NoTarget("dense 27B DFlash2 capture layers must belong to the target decoder")
     if not llm_args.disable_mm_encoder:
         raise NoTarget("dense 27B prototype is text-only; set disable_mm_encoder=true")
     if llm_args.attn_backend != "TRTLLM" or llm_args.torch_compile_config is not None:

@@ -23,8 +23,20 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--tokens", type=int, default=32)
     parser.add_argument("--batch", type=int, default=2)
+    parser.add_argument("--max-seq-len", type=int, default=1024)
     parser.add_argument("--kv-dtype", choices=("auto", "fp8"), default="auto")
+    parser.add_argument("--drafter", help="Standalone DFlash2 checkpoint")
+    parser.add_argument("--draft-len", type=int, default=7)
+    parser.add_argument("--ssm-dtype", choices=("bfloat16", "float32"), default="bfloat16")
+    parser.add_argument("--chat-template", action="store_true")
     args = parser.parse_args()
+    speculative_config = None
+    if args.drafter:
+        from tensorrt_llm.llmapi import DFlashDecodingConfig
+
+        speculative_config = DFlashDecodingConfig(
+            speculative_model=args.drafter, max_draft_len=args.draft_len
+        )
     prompts = [
         "The capital of France is",
         "What is 2 + 2?",
@@ -36,16 +48,29 @@ def main() -> None:
         modeling_v2=args.implementation,
         disable_mm_encoder=True,
         max_batch_size=args.batch,
-        max_seq_len=1024,
+        max_seq_len=args.max_seq_len,
         max_num_tokens=256,
+        speculative_config=speculative_config,
         kv_cache_config={
             "dtype": args.kv_dtype,
             "free_gpu_memory_fraction": 0.2,
             "enable_block_reuse": False,
-            "mamba_ssm_cache_dtype": "bfloat16",
+            "mamba_ssm_cache_dtype": args.ssm_dtype,
         },
         enable_autotuner=False,
+        enable_iter_perf_stats=bool(args.drafter),
+        max_stats_len=1000,
     ) as model:
+        if args.chat_template:
+            prompts = [
+                model.tokenizer.apply_chat_template(
+                    [{"role": "user", "content": prompt}],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    enable_thinking=False,
+                )
+                for prompt in prompts
+            ]
         sampling = SamplingParams(max_tokens=args.tokens, temperature=0)
         model.generate(prompts[: args.batch], sampling)
         start = time.perf_counter()
@@ -53,6 +78,7 @@ def main() -> None:
         elapsed = time.perf_counter() - start
         data = dict(
             implementation=args.implementation,
+            drafter=args.drafter,
             seconds=elapsed,
             results=[
                 dict(
@@ -63,6 +89,18 @@ def main() -> None:
                 for prompt, result in zip(prompts, results)
             ],
         )
+        if args.drafter:
+            stats = model.get_stats(timeout=2)
+            data["speculative_stats"] = [
+                item["specDecodingStats"] for item in stats if item.get("specDecodingStats")
+            ]
+            iterations = [item for item in data["speculative_stats"] if item["numDraftTokens"] > 0]
+            requests = sum(item["numRequestsWithDraftTokens"] for item in iterations)
+            data["acceptance_length"] = (
+                1 + sum(item["numAcceptedTokens"] for item in iterations) / requests
+                if requests
+                else None
+            )
         args.output.write_text(json.dumps(data, indent=2) + "\n")
         print(json.dumps(data, indent=2), flush=True)
 

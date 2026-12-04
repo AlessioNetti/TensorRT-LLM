@@ -26,12 +26,14 @@ from tensorrt_llm._torch.autotuner import AutoTuner, DynamicTensorSpec
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2 import disable_v2_by_default
 from tensorrt_llm._torch.modeling_v2.catalog.attention.fused_qk_norm_rope import fused_qk_norm_rope
-from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
+from tensorrt_llm._torch.models.modeling_utils import DecoderModel
 from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
 from tensorrt_llm._torch.modules.low_m_gemm import LowMGemmDispatcher
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel_deferred_join
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.recurrent_state_spec import recurrent_state_spec_from_mamba_params
+from tensorrt_llm._torch.speculative import SpecMetadata
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -44,6 +46,7 @@ from ..ops.ssm.flashinfer_chunk_gated_delta_rule import flashinfer_chunk_gated_d
 from ..ops.ssm.gdn_decode_rows_gated_norm import gdn_decode_rows
 from ..ops.ssm.gdn_prefill_conv_post import gdn_prefill_conv_post
 from .ops.input_norm import gemma_norm_dual
+from .speculative import Dense27BSpeculativeGDN
 from .weights import PREFIX, Projection, load_kv_scale, load_tensor, projection_for
 
 
@@ -106,6 +109,11 @@ class DenseBlock(nn.Module):
             self.a_log = _parameter(self.hv, dtype=torch.float32)
             self.dt_bias = _parameter(self.hv, dtype=torch.float32)
             self.gated_norm = _parameter(self.dv)
+            self.speculative_core = (
+                Dense27BSpeculativeGDN(config, self)
+                if getattr(config, "spec_config", None) is not None
+                else None
+            )
         else:
             self.hq, self.hkv, self.dim = (
                 text.num_attention_heads,
@@ -153,6 +161,8 @@ class DenseBlock(nn.Module):
                 (self.gated_norm, "norm.weight"),
             ):
                 load_tensor(field, source, self.prefix + "linear_attn." + key, consumed)
+            if self.speculative_core is not None:
+                self.speculative_core.bind_weights(self)
         else:
             load_tensor(self.q_norm, source, self.prefix + "self_attn.q_norm.weight", consumed)
             load_tensor(self.k_norm, source, self.prefix + "self_attn.k_norm.weight", consumed)
@@ -231,6 +241,7 @@ class DenseBlock(nn.Module):
         step: tuple,
         cache: object,
         quantized: torch.Tensor | None = None,
+        spec_metadata: SpecMetadata | None = None,
     ) -> torch.Tensor:
         nctx, npre, live, slots, initial, qsl, qsl_long = step
         projected = None
@@ -281,7 +292,20 @@ class DenseBlock(nn.Module):
         else:
             gates = projected[:, -2 * self.hv :]
         output = x.new_empty((x.shape[0], self.hv * self.dv))
-        if npre:
+        if self.speculative_core is not None:
+            if projection_join is not None:
+                projection_join.wait()
+                projection_join = None
+            self.speculative_core.forward_core(
+                projected[:live, : self.conv_width],
+                gates[:live, : self.hv],
+                gates[:live, self.hv :],
+                md,
+                md.mamba_metadata,
+                spec_metadata=spec_metadata,
+                output=output[:live].view(1, live, self.hv, self.dv),
+            )
+        elif npre:
             if projection_join is not None:
                 projection_join.wait()
                 projection_join = None
@@ -319,7 +343,7 @@ class DenseBlock(nn.Module):
                 has_initial_state=initial[:nctx],
                 linear_gate=True,
             )
-        if live > npre:
+        if self.speculative_core is None and live > npre:
             decode = projected[npre:live]
             causal_conv1d_update(
                 x=decode[:, : self.conv_width],
@@ -334,7 +358,7 @@ class DenseBlock(nn.Module):
         # Convolution consumes only qkv; join the a/b stream at its first reader.
         if projection_join is not None:
             projection_join.wait()
-        if live > npre:
+        if self.speculative_core is None and live > npre:
             decode_slots = (
                 md.mamba_metadata.state_indices_decode[: live - npre]
                 if nctx and md is not None
@@ -453,7 +477,12 @@ class Dense27BCore(DecoderModel):
     def __init__(self, model_config: ModelConfig) -> None:
         super().__init__(model_config)
         text = model_config.pretrained_config
-        self.embed = _parameter(text.vocab_size, text.hidden_size)
+        self.embed_tokens = nn.Embedding(
+            text.vocab_size,
+            text.hidden_size,
+            _weight=_parameter(text.vocab_size, text.hidden_size),
+            _freeze=True,
+        )
         self.final_norm = _parameter(text.hidden_size)
         self.layers = nn.ModuleList(
             DenseBlock(model_config, i) for i in range(text.num_hidden_layers)
@@ -488,12 +517,17 @@ class Dense27BCore(DecoderModel):
         self._manager = None
         self._caches: dict[int, object] = {}
 
+    @property
+    def embed(self) -> nn.Parameter:
+        return self.embed_tokens.weight
+
     def forward(
         self,
         input_ids: torch.Tensor,
         position_ids: torch.Tensor,
         attn_metadata: object,
         inputs_embeds: torch.Tensor | None = None,
+        spec_metadata: SpecMetadata | None = None,
         **kwargs: object,
     ) -> torch.Tensor:
         md = attn_metadata
@@ -540,7 +574,7 @@ class Dense27BCore(DecoderModel):
                     x, residual, layer.input_norm, layer.eps
                 )
             x = (
-                layer.gdn(x, md, step, self._caches[layer.index], quantized)
+                layer.gdn(x, md, step, self._caches[layer.index], quantized, spec_metadata)
                 if layer.linear
                 else layer.attention(x, positions, md, self.cos_sin, quantized)
             )
@@ -554,6 +588,8 @@ class Dense27BCore(DecoderModel):
                     x, residual, layer.post_norm, layer.eps
                 )
                 x = layer.mlp(x)
+            if spec_metadata is not None and spec_metadata.is_layer_capture(layer.index):
+                spec_metadata.maybe_capture_hidden_states(layer.index, x, residual)
         torch.ops.trtllm.flashinfer_gemma_fused_add_rmsnorm(
             x, residual, self.final_norm, self.model_config.pretrained_config.rms_norm_eps
         )
@@ -561,7 +597,7 @@ class Dense27BCore(DecoderModel):
 
 
 @disable_v2_by_default
-class ModelingV2Qwen3827BSm10xTp1(DecoderModelForCausalLM):
+class ModelingV2Qwen3827BSm10xTp1(SpecDecOneEngineForCausalLM):
     """Opt-in text-only 27B benchmark target with native checkpoint precision."""
 
     mamba_metadata_cls = GDNMambaMetadata
@@ -575,7 +611,7 @@ class ModelingV2Qwen3827BSm10xTp1(DecoderModelForCausalLM):
         model_config.pretrained_config = text
         super().__init__(
             Dense27BCore(model_config),
-            config=model_config,
+            model_config=model_config,
             hidden_size=text.hidden_size,
             vocab_size=text.vocab_size,
         )
@@ -584,7 +620,7 @@ class ModelingV2Qwen3827BSm10xTp1(DecoderModelForCausalLM):
         self.lm_head = projection_for(
             model_config, ("lm_head",), (text.vocab_size,), text.hidden_size
         )
-        self.epilogue = [self.lm_head]
+        self.epilogue[0] = self.lm_head
         logger.info("Modeling V2 dense Qwen3.8-27B TP1 prototype: existing kernels, SiLU GDN gate")
 
     def __post_init__(self) -> None:
@@ -618,6 +654,13 @@ class ModelingV2Qwen3827BSm10xTp1(DecoderModelForCausalLM):
             self.model.model_config.max_seq_len
             or self.model.model_config.pretrained_config.max_position_embeddings
         )
+        if self.spec_config is not None:
+            from tensorrt_llm._torch.speculative.utils import get_num_extra_kv_tokens
+
+            # Verification and overlap scheduling address padding positions
+            # beyond the request's sequence limit, as in the engine's KV budget.
+            length += 2 * (self.spec_config.tokens_per_gen_step - 1)
+            length += get_num_extra_kv_tokens(self.spec_config)
         device = self.model.embed.device
         inv = 10000000.0 ** (-torch.arange(0, 64, 2, dtype=torch.float32, device=device) / 64)
         angles = torch.arange(length, dtype=torch.float32, device=device)[:, None] * inv[None, :]
@@ -632,3 +675,5 @@ class ModelingV2Qwen3827BSm10xTp1(DecoderModelForCausalLM):
 
     def post_load_weights(self) -> None:
         """Loading already produces the native operators' final layouts."""
+        if self.spec_worker is not None:
+            super().post_load_weights()
