@@ -41,9 +41,18 @@ FlashInfer TRTLLM-gen, follows the normal runtime capabilities.
 Only BF16-activation text inference is admitted, without speculative decoding,
 LoRA or prefix block reuse. The checkpoint must have the exact admitted geometry, RoPE and
 gating. Projection operands support BF16, per-tensor FP8, block FP8 and NVFP4;
-NVFP4 concatenation requires identical global scales and preserves the packed
-codes and block scales. FP8 concatenation uses the built-in mapper's common
-weight scale convention. End-to-end qualification must be repeated for each
+NVFP4 concatenation uses identical global scales and preserves the packed
+codes and block scales. When NVFP4 input/global weight scales differ, the
+operands execute independently and their BF16 outputs are concatenated. Mixed
+formats use this independent path too, including FP8 GDN QKV with NVFP4 Z.
+Each operand retains its own activation quantization and weight scales.
+FP8 concatenation uses the built-in mapper's common weight scale convention,
+except for GDN A/B: differing scales keep those sensitive controls independent
+to avoid additional weight rounding. BF16 A/B retain the original fused path.
+FP8 KV-cache calibration accepts both the legacy shared scale and ModelOpt's
+`k_proj.k_scale` / `v_proj.v_scale` pair. The shared-scale attention backend
+uses their maximum for both K and V; missing pairs or invalid scales are rejected.
+End-to-end qualification must be repeated for each
 checkpoint/precision and GPU architecture being benchmarked.
 
 ## Running
@@ -147,6 +156,33 @@ LLM_MODELS_ROOT=/path/to/models python -m pytest -s -q \
 
 That test evaluates all 1,319 GSM8K examples at maximum batch 64 and requires
 the mean score to remain within 0.5 percentage points of the existing reference.
-The opt-in model still requires NVFP4 groups of 16 and matching global scales
-for lossless projection concatenation. A different checkpoint needs fresh
-loading, accuracy and performance qualification.
+The opt-in model requires NVFP4 groups of 16. Matching global scales retain
+the fused path; incompatible scales select independent projections. Fusions
+that require one common activation quantization are disabled for independent
+groups, including the packed-input gate/up fusion. Other groups retain their
+existing dispatch. A different checkpoint needs fresh loading, accuracy and
+performance qualification; the results above apply to the original checkpoint.
+
+## Mixed-precision loader validation
+
+The loader passes 55 focused routing/component checks. The
+`Qwen3.8-27B-NVFP4-more` checkpoint passes a full-model generation smoke check
+on B200 with V2 required, FP8
+KV cache, CUDA graphs, maximum batch two and 32 generated tokens per prompt.
+The four plain-text prompts produce sensible continuations. Artifacts are in
+`tmp/qwen27b-mixed-loader/`, including `components.xml`, `generation.json` and
+`generation-kv-scales.log`. This validates checkpoint loading and basic
+execution; full GSM8K accuracy for the experimental checkpoints remains unqualified.
+
+Its MLP gate/up and full-attention Q/K/V global scales match, retaining their
+fused execution. GDN QKV/Z use independent FP8/NVFP4 projections. A/B scales
+differ in 47 of 48 layers, selecting independent FP8 projections there.
+
+The additional NVFP4 projections did not improve C1 latency. A controlled B200
+comparison measured 2899.2 ms for the original reference checkpoint and
+2978.2 ms for `Qwen3.8-27B-NVFP4-more-2`. A single-row NVFP4 output-projection
+dispatch trial measured 2957.1 ms and was reverted. The original checkpoint
+remains the benchmark baseline; these changes provide checkpoint compatibility.
+Artifacts and the rejected patch are in `tmp/qwen27b-more2-one-iteration/`.
+The reference checkpoint's C1 result is consistent with the earlier 2896.2 ms
+control. C16/C64 were not requalified specifically for the compatibility changes.

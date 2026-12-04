@@ -44,7 +44,7 @@ from ..ops.ssm.flashinfer_chunk_gated_delta_rule import flashinfer_chunk_gated_d
 from ..ops.ssm.gdn_decode_rows_gated_norm import gdn_decode_rows
 from ..ops.ssm.gdn_prefill_conv_post import gdn_prefill_conv_post
 from .ops.input_norm import gemma_norm_dual
-from .weights import PREFIX, Projection, load_tensor, projection_for
+from .weights import PREFIX, Projection, load_kv_scale, load_tensor, projection_for
 
 
 def _projection_bucket(rows: int) -> int:
@@ -66,8 +66,20 @@ class DenseBlock(nn.Module):
         self.linear = text.layer_types[index] == "linear_attention"
         self.prefix = f"{PREFIX}layers.{index}."
 
-        def projection(names: tuple[str, ...], rows: tuple[int, ...], cols: int) -> Projection:
-            return projection_for(config, tuple(self.prefix + name for name in names), rows, cols)
+        def projection(
+            names: tuple[str, ...],
+            rows: tuple[int, ...],
+            cols: int,
+            *,
+            preserve_fp8_scales: bool = False,
+        ) -> Projection:
+            return projection_for(
+                config,
+                tuple(self.prefix + name for name in names),
+                rows,
+                cols,
+                preserve_fp8_scales=preserve_fp8_scales,
+            )
 
         self.input_norm = _parameter(h)
         self.post_norm = _parameter(h)
@@ -84,7 +96,10 @@ class DenseBlock(nn.Module):
                 h,
             )
             self.ab = projection(
-                ("linear_attn.in_proj_a", "linear_attn.in_proj_b"), (self.hv, self.hv), h
+                ("linear_attn.in_proj_a", "linear_attn.in_proj_b"),
+                (self.hv, self.hv),
+                h,
+                preserve_fp8_scales=True,
             )
             self.output = projection(("linear_attn.out_proj",), (h,), self.hv * self.dv)
             self.conv_weight = _parameter(self.conv_width, 1, text.linear_conv_kernel_dim)
@@ -121,7 +136,7 @@ class DenseBlock(nn.Module):
             self.register_buffer("kv_quant_orig", None, persistent=False)
 
     def load(self, source: Mapping[str, torch.Tensor], consumed: set[str]) -> None:
-        for module in self.modules():
+        for module in self.children():
             if isinstance(module, Projection):
                 module.load(source, consumed)
         for field, key in (
@@ -141,11 +156,7 @@ class DenseBlock(nn.Module):
         else:
             load_tensor(self.q_norm, source, self.prefix + "self_attn.q_norm.weight", consumed)
             load_tensor(self.k_norm, source, self.prefix + "self_attn.k_norm.weight", consumed)
-            key = self.prefix + "self_attn.kv_cache_scaling_factor"
-            if key in source:
-                load_tensor(self.kv_scale, source, key, consumed)
-            else:
-                self.kv_scale.data.fill_(1)
+            load_kv_scale(self.kv_scale, source, self.prefix + "self_attn.", consumed)
             self.kv_quant_orig = self.kv_scale.reshape(1)
             self.kv_orig_quant = self.kv_quant_orig.reciprocal()
 

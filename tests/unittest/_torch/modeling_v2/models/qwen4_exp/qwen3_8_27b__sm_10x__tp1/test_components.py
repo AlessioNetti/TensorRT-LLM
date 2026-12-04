@@ -157,7 +157,8 @@ def test_recurrent_steps_and_silu_gate(dtype: torch.dtype) -> None:
 
 
 @torch.inference_mode()
-def test_native_nvfp4_fused_projection() -> None:
+@pytest.mark.parametrize("scale_mismatch", [None, "input_scale", "weight_scale_2"])
+def test_native_nvfp4_fused_projection(scale_mismatch: str | None) -> None:
     """Concatenated packed weights/scales equal two independent native GEMMs."""
     torch.manual_seed(104)
     names = ("gate", "up")
@@ -172,6 +173,8 @@ def test_native_nvfp4_fused_projection() -> None:
         )
         source[name + ".weight_scale_2"] = torch.tensor(0.01, device="cuda")
         source[name + ".input_scale"] = torch.tensor(0.001, device="cuda")
+    if scale_mismatch is not None:
+        source["up." + scale_mismatch] *= 2
     fused = Projection(names, (128, 128), 512, configs).cuda()
     fused.load(source, set())
     separate = [Projection((name,), (128,), 512, configs).cuda() for name in names]
@@ -179,7 +182,14 @@ def test_native_nvfp4_fused_projection() -> None:
         linear.load(source, set())
     x = torch.randn(4, 512, device="cuda", dtype=torch.bfloat16)
     expected = torch.cat([linear(x) for linear in separate], dim=-1)
-    torch.testing.assert_close(fused(x), expected, atol=0.008, rtol=0.02)
+    if scale_mismatch is None:
+        assert not fused.parts
+        torch.testing.assert_close(fused(x), expected, atol=0.008, rtol=0.02)
+    else:
+        assert fused.algo == QuantAlgo.MIXED_PRECISION
+        torch.testing.assert_close(fused(x), expected, atol=0, rtol=0)
+        for part, name in zip(fused.parts, names):
+            torch.testing.assert_close(part.weight, source[name + ".weight"], atol=0, rtol=0)
     # Feed an existing fused SwiGLU/quantization operator directly to the
     # projection, including its typed FP4/FP8 outputs.
     configs["down"] = SimpleNamespace(quant_algo=QuantAlgo.NVFP4)
@@ -194,9 +204,72 @@ def test_native_nvfp4_fused_projection() -> None:
     packed = torch.ops.trtllm.swiglu_nvfp4_quantize(projected, down.quant_scale)
     ordinary = torch.ops.trtllm.flashinfer_silu_and_mul(projected)
     torch.testing.assert_close(down(packed), down(ordinary), atol=0.008, rtol=0.04)
-    source["up.input_scale"] *= 2
-    with pytest.raises(ValueError, match="global scales"):
-        fused.load(source, set())
+
+
+@torch.inference_mode()
+def test_mixed_format_projection_and_fp8_controls() -> None:
+    """Mixed QKV/Z and narrow FP8 A/B preserve each calibrated operand."""
+    torch.manual_seed(109)
+    names = ("qkv", "z", "a", "b")
+    rows = (128, 128, 48, 48)
+    configs = {
+        name: SimpleNamespace(quant_algo=QuantAlgo.NVFP4 if name == "z" else QuantAlgo.FP8)
+        for name in names
+    }
+    source = {}
+    for index, (name, count) in enumerate(zip(names, rows)):
+        if name == "z":
+            source[name + ".weight"] = torch.randint(
+                0, 256, (count, 256), dtype=torch.uint8, device="cuda"
+            )
+            source[name + ".weight_scale"] = torch.ones(
+                count, 32, dtype=torch.float8_e4m3fn, device="cuda"
+            )
+            source[name + ".weight_scale_2"] = torch.tensor([0.01], device="cuda")
+        else:
+            source[name + ".weight"] = torch.randn(count, 512, device="cuda").to(
+                torch.float8_e4m3fn
+            )
+            source[name + ".weight_scale"] = torch.tensor([0.01 * (index + 1)], device="cuda")
+        source[name + ".input_scale"] = torch.tensor([0.01 * (index + 1)], device="cuda")
+    qkvz = Projection(names[:2], rows[:2], 512, configs).cuda()
+    ab = Projection(names[2:], rows[2:], 512, configs, preserve_fp8_scales=True).cuda()
+    consumed = set()
+    for projection in (qkvz, ab):
+        projection.load(source, consumed)
+        assert projection.algo == QuantAlgo.MIXED_PRECISION
+        assert projection.weight is None
+    assert consumed == set(source)
+    independent = [
+        Projection((name,), (count,), 512, configs).cuda() for name, count in zip(names, rows)
+    ]
+    for projection in independent:
+        projection.load(source, set())
+    x = torch.randn(4, 512, dtype=torch.bfloat16, device="cuda")
+
+    def check() -> None:
+        values = [projection(x) for projection in independent]
+        torch.testing.assert_close(qkvz(x), torch.cat(values[:2], dim=-1), atol=0, rtol=0)
+        torch.testing.assert_close(ab(x), torch.cat(values[2:], dim=-1), atol=0, rtol=0)
+
+    check()
+    for part in ab.parts:
+        name = part.names[0]
+        assert torch.equal(
+            part.weight.view(torch.uint8), source[name + ".weight"].view(torch.uint8)
+        )
+        torch.testing.assert_close(
+            part.weight_scale, source[name + ".weight_scale"], atol=0, rtol=0
+        )
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured_qkvz, captured_ab = qkvz(x), ab(x)
+    x.mul_(0.5)
+    graph.replay()
+    torch.testing.assert_close(captured_qkvz, qkvz(x), atol=0, rtol=0)
+    torch.testing.assert_close(captured_ab, ab(x), atol=0, rtol=0)
+    with pytest.raises(TypeError, match="unquantized"):
+        qkvz(x.to(torch.float8_e4m3fn))
 
 
 @torch.inference_mode()

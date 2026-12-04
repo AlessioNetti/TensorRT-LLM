@@ -4,7 +4,8 @@
 
 FP8 operands retain calibrated activation scales. Concatenating FP8 projections
 uses the same common-weight-scale requantization as the built-in Qwen mapper.
-NVFP4 projections are concatenated only when their global scales agree.
+Mixed formats and incompatible NVFP4 scales execute as separate projections,
+preserving the checkpoint's packed operands and calibration scales.
 """
 
 from __future__ import annotations
@@ -27,7 +28,12 @@ PREFIX = "model.language_model."
 
 
 def projection_for(
-    config: ModelConfig, names: tuple[str, ...], rows: tuple[int, ...], columns: int
+    config: ModelConfig,
+    names: tuple[str, ...],
+    rows: tuple[int, ...],
+    columns: int,
+    *,
+    preserve_fp8_scales: bool = False,
 ) -> Projection:
     """Resolve checkpoint quantization, including exclusions, for every operand."""
     configs = dict(config.quant_config_dict or {})
@@ -38,7 +44,9 @@ def projection_for(
             name
         ) or quant.is_module_excluded_from_quantization(name.replace(PREFIX, "model.")):
             configs[name] = QuantConfig()
-    return Projection(names, rows, columns, configs, default)
+    return Projection(
+        names, rows, columns, configs, default, preserve_fp8_scales=preserve_fp8_scales
+    )
 
 
 def _tensor(value: torch.Tensor, device: torch.device) -> torch.Tensor:
@@ -57,6 +65,8 @@ class Projection(nn.Module):
         columns: int,
         quant_configs: Mapping[str, object],
         default_algo: str | None = None,
+        *,
+        preserve_fp8_scales: bool = False,
     ) -> None:
         super().__init__()
         self.names, self.rows, self.columns = names, rows, columns
@@ -67,11 +77,15 @@ class Projection(nn.Module):
         algos = tuple(
             getattr(quant_configs.get(name), "quant_algo", default_algo) for name in names
         )
-        if len(set(algos)) != 1:
-            raise ValueError(f"Projection {names} has incompatible algorithms {algos}")
-        self.algo = algos[0]
-        if self.algo not in (None, QuantAlgo.FP8, QuantAlgo.NVFP4, QuantAlgo.FP8_BLOCK_SCALES):
-            raise ValueError(f"Unsupported projection algorithm {self.algo} for {names}")
+        if not names or len(names) != len(rows):
+            raise ValueError("Projection names and row counts must be nonempty and aligned")
+        for algo in algos:
+            if algo not in (None, QuantAlgo.FP8, QuantAlgo.NVFP4, QuantAlgo.FP8_BLOCK_SCALES):
+                raise ValueError(f"Unsupported projection algorithm {algo} for {names}")
+        self.algos = algos
+        self.preserve_fp8_scales = preserve_fp8_scales
+        self.parts = nn.ModuleList()
+        self.algo = algos[0] if len(set(algos)) == 1 else QuantAlgo.MIXED_PRECISION
         self.out_features = sum(rows)
         self.in_features = columns
         self.num_embeddings = self.out_features
@@ -79,6 +93,13 @@ class Projection(nn.Module):
         self.tp_size = 1
         self.gather_output = False
         self.vocab_size_padded = self.out_features
+        self.register_buffer("swiglu_weight", None, persistent=False)
+        self.register_buffer("swiglu_scale", None, persistent=False)
+        self.register_buffer("alpha", None, persistent=False)
+        self.register_buffer("quant_scale", None, persistent=False)
+        if self.algo == QuantAlgo.MIXED_PRECISION:
+            self._split()
+            return
         packed = self.algo == QuantAlgo.NVFP4
         dtype = (
             torch.uint8
@@ -110,13 +131,27 @@ class Projection(nn.Module):
             self.weight_scale_2 = nn.Parameter(
                 torch.empty(1, dtype=torch.float32), requires_grad=False
             )
-        self.register_buffer("swiglu_weight", None, persistent=False)
-        self.register_buffer("swiglu_scale", None, persistent=False)
-        self.register_buffer("alpha", None, persistent=False)
-        self.register_buffer("quant_scale", None, persistent=False)
+
+    def _split(self, device: torch.device | None = None) -> None:
+        """Keep independent operands when one GEMM cannot preserve their scales."""
+        self.algo = QuantAlgo.MIXED_PRECISION
+        for field in ("weight", "weight_scale", "input_scale", "weight_scale_2"):
+            self.register_parameter(field, None)
+        self.swiglu_weight = self.swiglu_scale = self.alpha = self.quant_scale = None
+        self.fp8_output_gemv = self.small_n_decode = False
+        for name, rows, algo in zip(self.names, self.rows, self.algos):
+            part = Projection((name,), (rows,), self.columns, {}, algo)
+            if device is not None:
+                part.to(device=device)
+            part.fp8_dispatcher = self.fp8_dispatcher
+            self.parts.append(part)
 
     def load(self, source: Mapping[str, torch.Tensor], consumed: set[str]) -> None:
         """Load every declared source, then form the kernel's weight layout once."""
+        if self.parts:
+            for part in self.parts:
+                part.load(source, consumed)
+            return
         device = self.weight.device
 
         def read(name: str) -> torch.Tensor:
@@ -137,6 +172,13 @@ class Projection(nn.Module):
         elif self.algo == QuantAlgo.FP8:
             scales = [read(name + ".weight_scale").float().reshape(1) for name in self.names]
             inputs = [read(name + ".input_scale").float().reshape(1) for name in self.names]
+            if self.preserve_fp8_scales and (
+                any(not torch.equal(scales[0], value) for value in scales[1:])
+                or any(not torch.equal(inputs[0], value) for value in inputs[1:])
+            ):
+                self._split(device)
+                self.load(source, consumed)
+                return
             common = torch.stack(scales).amax().reshape(1)
             codes = [
                 (code.float() * (scale / common)).to(code.dtype)
@@ -145,17 +187,24 @@ class Projection(nn.Module):
             self.weight.data.copy_(torch.cat(codes))
             self.weight_scale.data.copy_(common)
             self.input_scale.data.copy_(torch.stack(inputs).amax().reshape(1))
-            self.fp8_output_gemv = (self.out_features, self.columns) == (
-                5120,
-                6144,
-            ) and torch.cuda.get_device_capability(device) == (10, 0)
+            self.fp8_output_gemv = (
+                (self.out_features, self.columns)
+                == (
+                    5120,
+                    6144,
+                )
+                and device.type == "cuda"
+                and torch.cuda.get_device_capability(device) == (10, 0)
+            )
         elif self.algo == QuantAlgo.NVFP4:
             inputs = [read(name + ".input_scale").float().reshape(1) for name in self.names]
             globals_ = [read(name + ".weight_scale_2").float().reshape(1) for name in self.names]
             if any(not torch.equal(inputs[0], value) for value in inputs[1:]) or any(
                 not torch.equal(globals_[0], value) for value in globals_[1:]
             ):
-                raise ValueError(f"Concatenating {self.names} would change NVFP4 global scales")
+                self._split(device)
+                self.load(source, consumed)
+                return
             scales = [read(name + ".weight_scale") for name in self.names]
             self.weight.data.copy_(torch.cat(codes))
             # The checkpoint holds unswizzled scales; the native GEMMs consume R128c4.
@@ -199,6 +248,10 @@ class Projection(nn.Module):
 
     def forward(self, x: torch.Tensor | tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
         """Execute using native operators; a tuple is prequantized NVFP4 data/scales."""
+        if self.parts:
+            if isinstance(x, tuple) or x.dtype == torch.float8_e4m3fn:
+                raise TypeError("Independent projections require unquantized activations")
+            return torch.cat([part(x) for part in self.parts], dim=-1)
         if self.algo == QuantAlgo.NVFP4:
             data, scales = (
                 x
@@ -279,3 +332,27 @@ def load_tensor(
         raise ValueError(f"{name}: expected {parameter.shape}, got {value.shape}")
     parameter.data.copy_(value)
     consumed.add(name)
+
+
+def load_kv_scale(
+    parameter: torch.Tensor,
+    source: Mapping[str, torch.Tensor],
+    prefix: str,
+    consumed: set[str],
+) -> None:
+    """Load legacy or separate K/V calibration into the shared FP8 cache scale."""
+    legacy = prefix + "kv_cache_scaling_factor"
+    keys = (prefix + "k_proj.k_scale", prefix + "v_proj.v_scale")
+    present = tuple(key in source for key in keys)
+    if any(present) and not all(present):
+        raise ValueError(f"K and V cache scales must be loaded together: {prefix}")
+    names = ([legacy] if legacy in source else []) + (list(keys) if all(present) else [])
+    values = [_tensor(source[name], parameter.device).float().reshape(()) for name in names]
+    if values:
+        scales = torch.stack(values)
+        if not bool((torch.isfinite(scales) & (scales > 0)).all()):
+            raise ValueError(f"KV cache scales must be finite and positive: {prefix}")
+        parameter.data.copy_(scales.amax().reshape_as(parameter))
+        consumed.update(names)
+    else:
+        parameter.data.fill_(1)

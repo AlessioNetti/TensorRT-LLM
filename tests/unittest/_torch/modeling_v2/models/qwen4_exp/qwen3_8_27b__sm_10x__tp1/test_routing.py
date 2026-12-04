@@ -5,9 +5,11 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from tensorrt_llm._torch.modeling_v2 import NoTarget
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_27b__sm_10x__tp1.weights import (
+    load_kv_scale,
     projection_for,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.routing import route_dense_27b
@@ -101,3 +103,28 @@ def test_projection_global_quantization_and_exclusion(excluded: bool) -> None:
     )
     head = projection_for(config, ("lm_head",), (128,), 128)
     assert head.algo == (None if excluded else QuantAlgo.FP8)
+
+
+@pytest.mark.parametrize("layout", ["absent", "legacy", "separate", "both"])
+def test_kv_scale_checkpoint_layout(layout: str) -> None:
+    """Consume ModelOpt's separate K/V metadata and preserve the legacy format."""
+    source = {}
+    if layout in ("legacy", "both"):
+        source["attn.kv_cache_scaling_factor"] = torch.tensor(0.25)
+    if layout in ("separate", "both"):
+        source["attn.k_proj.k_scale"] = torch.tensor(0.125)
+        source["attn.v_proj.v_scale"] = torch.tensor(0.5)
+    scale = torch.empty(())
+    consumed = set()
+    load_kv_scale(scale, source, "attn.", consumed)
+    assert consumed == set(source)
+    assert scale.item() == {"absent": 1, "legacy": 0.25, "separate": 0.5, "both": 0.5}[layout]
+
+
+@pytest.mark.parametrize("bad_scale", [None, 0.0, float("nan")])
+def test_kv_scale_rejects_invalid_metadata(bad_scale: float | None) -> None:
+    source = {"attn.k_proj.k_scale": torch.tensor(0.125)}
+    if bad_scale is not None:
+        source["attn.v_proj.v_scale"] = torch.tensor(bad_scale)
+    with pytest.raises(ValueError, match="scales"):
+        load_kv_scale(torch.empty(()), source, "attn.", set())
