@@ -13,7 +13,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_27b__sm_10x__tp1.w
     projection_for,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.routing import route_dense_27b
-from tensorrt_llm.llmapi import DFlashDecodingConfig, MTPDecodingConfig
+from tensorrt_llm.llmapi import DFlashDecodingConfig, DSparkDecodingConfig, MTPDecodingConfig
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -73,6 +73,65 @@ def test_dense_dflash2_route(algo: QuantAlgo) -> None:
         max_draft_len=7, target_layer_ids=[5, 19, 33, 47, 61], spec_dec_variant=2
     )
     assert route_dense_27b(config, args, (10, 0)).__name__ == "ModelingV2Qwen3827BSm10xTp1"
+
+
+def _dspark(schedule: bool = False) -> DSparkDecodingConfig:
+    return DSparkDecodingConfig(
+        speculative_model="standalone-dspark",
+        max_draft_len=7,
+        block_size=7,
+        target_layer_ids=[4, 16, 28, 40, 52],
+        draft_len_schedule={1: 7, 2: 3, 3: 0} if schedule else None,
+    )
+
+
+@pytest.mark.parametrize("algo", [QuantAlgo.FP8_BLOCK_SCALES, QuantAlgo.NVFP4])
+@pytest.mark.parametrize("capability", [(10, 0), (10, 7)])
+@pytest.mark.parametrize("schedule", [False, True])
+def test_dense_dspark_route(algo: QuantAlgo, capability: tuple[int, int], schedule: bool) -> None:
+    config, args = _deployment()
+    config.quant_config.quant_algo = algo
+    config.quant_config.group_size = 16
+    config.spec_config = _dspark(schedule)
+    assert route_dense_27b(config, args, capability).__name__ == "ModelingV2Qwen3827BSm10xTp1"
+
+
+@pytest.mark.parametrize(
+    "change,message",
+    [
+        ("drafter", "standalone drafter"),
+        ("embedded", "standalone drafter"),
+        ("confidence", "confidence scheduling"),
+        ("acceptance", "acceptance-rate cutoffs"),
+        ("state", "BF16 recurrent state"),
+        ("width", "at most 7 drafts"),
+        ("missing_taps", "resolved capture layers"),
+        ("negative_tap", "resolved capture layers"),
+        ("large_tap", "resolved capture layers"),
+    ],
+)
+def test_dense_refuses_unsupported_dspark(change: str, message: str) -> None:
+    config, args = _deployment()
+    config.spec_config = spec = _dspark(True)
+    if change == "drafter":
+        spec.speculative_model = None
+    elif change == "embedded":
+        spec.__dict__["draft_is_embedded_in_target"] = True
+    elif change == "confidence":
+        spec.enable_confidence_scheduling = True
+    elif change == "acceptance":
+        spec.acceptance_rate_window_size = 10
+        spec.acceptance_rate_threshold = 0.2
+    elif change == "state":
+        config.quant_config.mamba_ssm_cache_dtype = "float32"
+    elif change == "width":
+        spec.max_draft_len = spec.block_size = 8
+    else:
+        spec.target_layer_ids = {"missing_taps": None, "negative_tap": [-1], "large_tap": [64]}[
+            change
+        ]
+    with pytest.raises(NoTarget, match=message):
+        route_dense_27b(config, args, (10, 7))
 
 
 @pytest.mark.parametrize("draft_len", [1, 3, 7])

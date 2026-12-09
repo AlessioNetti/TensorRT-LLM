@@ -17,7 +17,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional, Tuple
 
-from tensorrt_llm.llmapi.llm_args import DFlashDecodingConfig, MTPDecodingConfig
+from tensorrt_llm.llmapi.llm_args import (
+    DFlashDecodingConfig,
+    DSparkDecodingConfig,
+    MTPDecodingConfig,
+)
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, routes
@@ -108,9 +112,30 @@ def route_dense_27b(
                 )
             if getattr(text, "mtp_num_hidden_layers", 1) != 1:
                 raise NoTarget("dense 27B MTP requires one native prediction head")
+        elif isinstance(spec, DSparkDecodingConfig):
+            if not spec.speculative_model or spec.draft_is_embedded_in_target:
+                raise NoTarget("dense 27B DSpark requires a standalone drafter checkpoint")
+            if spec.enable_confidence_scheduling or spec.acceptance_rate_window_size:
+                raise NoTarget(
+                    "dense 27B DSpark supports batch-dependent schedules, not confidence "
+                    "scheduling or acceptance-rate cutoffs"
+                )
+            if spec.max_draft_len > 7 or getattr(
+                model_config.quant_config, "mamba_ssm_cache_dtype", None
+            ) not in (None, "bfloat16"):
+                raise NoTarget(
+                    "dense 27B DSpark requires BF16 recurrent state and at most 7 drafts"
+                )
+            if not spec.target_layer_ids or any(
+                index < 0 or index >= text.num_hidden_layers for index in spec.target_layer_ids
+            ):
+                raise NoTarget(
+                    "dense 27B DSpark requires resolved capture layers in the target decoder"
+                )
         elif not isinstance(spec, DFlashDecodingConfig):
             raise NoTarget(
-                "dense 27B prototype supports native MTP-Eagle, DFlash2 or no speculative decoding"
+                "dense 27B prototype supports native MTP-Eagle, DFlash2, standalone DSpark "
+                "or no speculative decoding"
             )
         elif spec.spec_dec_variant != 2 or not spec.target_layer_ids:
             raise NoTarget(

@@ -2377,7 +2377,12 @@ class DFlashWorker(SpecWorkerBase):
             else:
                 logits = raw_logits = logits.gather()
 
-        if K == 0:
+        track_without_drafting = (
+            K == 0
+            and self.spec_config.spec_dec_mode.is_dspark()
+            and self.spec_config.draft_len_schedule is not None
+        )
+        if K == 0 and not track_without_drafting:
             return self.skip_drafting(
                 input_ids,
                 position_ids,
@@ -2434,15 +2439,32 @@ class DFlashWorker(SpecWorkerBase):
 
         self._execute_guided_decoder_if_present(logits)
 
-        accepted_tokens, num_accepted_tokens = self.sample_and_accept_draft_tokens(
-            logits, attn_metadata, spec_metadata
-        )
+        skipped_outputs = None
+        if track_without_drafting:
+            # This also commits the target's recurrent state. Keep capturing
+            # its features below so a resumed drafter sees an unbroken context.
+            skipped_outputs = self.skip_drafting(
+                input_ids,
+                position_ids,
+                hidden_states,
+                logits,
+                attn_metadata,
+                spec_metadata,
+                draft_model,
+            )
+            accepted_tokens = skipped_outputs["new_tokens"]
+            num_accepted_tokens = skipped_outputs["new_tokens_lens"]
+        else:
+            accepted_tokens, num_accepted_tokens = self.sample_and_accept_draft_tokens(
+                logits, attn_metadata, spec_metadata
+            )
 
         # Opt-in acceptance recording (env-gated; eager-mode measurement
         # runs only). Skipped for CUDA-graph batches (capture/replay/warmup
         # use synthetic requests and forbid the host sync).
         if (
-            self._accept_stats is not None
+            not track_without_drafting
+            and self._accept_stats is not None
             and num_gens > 0
             and not spec_metadata.is_cuda_graph
             and not torch.cuda.is_current_stream_capturing()
@@ -2454,14 +2476,15 @@ class DFlashWorker(SpecWorkerBase):
             )
 
         # Update GDN/Mamba recurrent states to the accepted token's state.
-        self._commit_accepted_base_state(
-            SpeculativeAcceptance(
-                attn_metadata=attn_metadata,
-                num_accepted_tokens=num_accepted_tokens,
-                num_contexts=num_contexts,
-                num_gens=num_gens,
+        if not track_without_drafting:
+            self._commit_accepted_base_state(
+                SpeculativeAcceptance(
+                    attn_metadata=attn_metadata,
+                    num_accepted_tokens=num_accepted_tokens,
+                    num_contexts=num_contexts,
+                    num_gens=num_gens,
+                )
             )
-        )
 
         self._prepare_attn_metadata_for_dflash(attn_metadata, spec_metadata)
         self._prepare_kv_for_draft_forward(
@@ -2499,6 +2522,17 @@ class DFlashWorker(SpecWorkerBase):
             draft_model=draft_model,
             total_target_tokens=total_target_tokens,
         )
+
+        if skipped_outputs is not None:
+            self._restore_attn_metadata_from_spec_dec(attn_metadata)
+            self._apply_kv_rewind_after_draft(attn_metadata, spec_metadata)
+            self._rollback_guided_decoder_after_verify(num_accepted_tokens)
+            if is_warmup:
+                self._restore_ctx_len_device()
+                self._restore_ctx_len_host()
+                self._restore_warmup_state()
+            self._ctx_len_restore_pending = False
+            return skipped_outputs
 
         if num_gens > 0:
             with self.draft_kv_cache_context(attn_metadata, draft_kv_cache_manager):

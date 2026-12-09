@@ -20,13 +20,14 @@ DFlash accuracy test in ``integration/defs/accuracy/test_llm_api_pytorch.py``.
 """
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.speculative.dflash import DFlashWorker
-from tensorrt_llm.llmapi import DFlashDecodingConfig
+from tensorrt_llm.llmapi import DFlashDecodingConfig, DSparkDecodingConfig
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.skipif(
@@ -210,3 +211,107 @@ def test_ragged_step_gathers_each_requests_target_rows_by_window():
     rows = worker._gen_target_rows(captured, spec_metadata, gen_start=1, num_gens=2)
 
     assert rows.squeeze(1).tolist() == [1, 2, 2, 2, 3, 4, 5, 6]
+
+
+@pytest.mark.parametrize("mode", ["dspark", "dflash"])
+def test_scheduled_dspark_keeps_context_without_drafting(mode):
+    """Zero-draft steps append target features across graph replay without the backbone."""
+    config_cls = DSparkDecodingConfig if mode == "dspark" else DFlashDecodingConfig
+    config = config_cls(
+        max_draft_len=3,
+        draft_len_schedule={1: 3, 2: 0} if mode == "dspark" else None,
+        mask_token_id=0,
+    )
+    worker = DFlashWorker(config, Mapping())
+    hidden, head_dim, capacity = 8, 4, 32
+    worker._ctx_len = torch.tensor([5, 0], device="cuda", dtype=torch.long)
+    worker._ctx_len_host = [5, 0]
+    worker._ctx_base_pages = torch.zeros(2, device="cuda", dtype=torch.long)
+    worker._ctx_base_host = [0, 0]
+    worker._dummy_slot = 1
+    worker._max_ctx = capacity
+    worker._compute_block_size = 3
+    worker._batch_to_slot_buffer = DeviceCopyBuffer(torch.tensor([0], device="cuda"))
+    worker._ctx_k_buf = torch.zeros(2, 1, capacity, 1, head_dim, device="cuda")
+    worker._ctx_v_buf = torch.zeros_like(worker._ctx_k_buf)
+    captured = torch.ones(1, hidden, device="cuda")
+    outputs = {
+        "new_tokens": torch.ones(1, 1, dtype=torch.int32, device="cuda"),
+        "new_tokens_lens": torch.ones(1, dtype=torch.int32, device="cuda"),
+    }
+    worker.skip_drafting = Mock(return_value=outputs)
+    worker._lazy_init_ctx_buffers = Mock()
+    worker._refresh_ctx_block_tables = Mock()
+    worker._execute_guided_decoder_if_present = Mock()
+    worker._prepare_attn_metadata_for_dflash = Mock()
+    worker._prepare_kv_for_draft_forward = Mock()
+    worker._restore_attn_metadata_from_spec_dec = Mock()
+    worker._apply_kv_rewind_after_draft = Mock()
+    worker._rollback_guided_decoder_after_verify = Mock()
+    worker._commit_accepted_base_state = Mock(side_effect=AssertionError("double recurrent commit"))
+    worker.sample_and_accept_draft_tokens = Mock(
+        side_effect=AssertionError("unexpected verification")
+    )
+
+    def precompute_context_kv(projected, positions):
+        key = projected[:, :head_dim].reshape(-1, 1, 1, head_dim) + positions[:, None, None, None]
+        value = projected[:, head_dim:].reshape(-1, 1, 1, head_dim)
+        return key, value
+
+    draft_model = SimpleNamespace(
+        fc=object(),
+        hidden_norm=object(),
+        project_target_hidden=lambda x: x,
+        precompute_context_kv=precompute_context_kv,
+        draft_model_full=SimpleNamespace(
+            model=SimpleNamespace(embed_tokens=torch.nn.Embedding(16, hidden).cuda())
+        ),
+        dflash_forward=Mock(side_effect=AssertionError("unexpected drafter backbone")),
+    )
+    spec = SimpleNamespace(
+        runtime_draft_len=0,
+        is_cuda_graph=False,
+        request_ids=None,
+        hidden_size=hidden,
+        is_ragged_verify=False,
+        get_hidden_states=lambda n: captured[:n],
+    )
+    attn = SimpleNamespace(
+        num_seqs=1,
+        num_contexts=0,
+        num_ctx_tokens=0,
+        _seq_lens=torch.ones(1, dtype=torch.int32),
+        _seq_lens_cuda=torch.ones(1, dtype=torch.int32, device="cuda"),
+    )
+    args = (
+        torch.ones(1, dtype=torch.long, device="cuda"),
+        torch.tensor([5], device="cuda"),
+        captured,
+        torch.zeros(1, 16, device="cuda"),
+        attn,
+        spec,
+        draft_model,
+    )
+    worker._forward_impl(*args)
+    spec.is_cuda_graph = True
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        worker._forward_impl(*args)
+    for step in range(3):
+        captured.fill_(step + 2)
+        graph.replay()
+        torch.cuda.synchronize()
+        expected_length = 7 + step if mode == "dspark" else 5
+        assert worker._ctx_len.tolist() == [expected_length, 0]
+        if mode == "dspark":
+            column = expected_length - 1
+            torch.testing.assert_close(
+                worker._ctx_k_buf[0, 0, column],
+                torch.full((1, head_dim), step + 2 + column, device="cuda", dtype=torch.float32),
+            )
+            torch.testing.assert_close(
+                worker._ctx_v_buf[0, 0, column],
+                torch.full((1, head_dim), step + 2, device="cuda", dtype=torch.float32),
+            )
+    draft_model.dflash_forward.assert_not_called()
+    worker._commit_accepted_base_state.assert_not_called()

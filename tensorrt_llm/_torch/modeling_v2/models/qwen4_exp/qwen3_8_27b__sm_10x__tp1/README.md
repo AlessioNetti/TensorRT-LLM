@@ -39,7 +39,7 @@ attention backend. Backend selection, including
 FlashInfer TRTLLM-gen, follows the normal runtime capabilities.
 
 Only BF16-activation text inference is admitted, with ordinary decoding, native
-linear MTP-Eagle or one-engine DFlash2 using a standalone drafter checkpoint, without LoRA or prefix
+linear MTP-Eagle or one-engine DFlash2/DSpark using a standalone drafter checkpoint, without LoRA or prefix
 block reuse. The checkpoint must have the exact admitted geometry, RoPE and
 gating. Projection operands support BF16, per-tensor FP8, block FP8 and NVFP4;
 NVFP4 concatenation uses identical global scales and preserves the packed
@@ -58,7 +58,7 @@ uses their maximum for both K and V; missing pairs or invalid scales are rejecte
 End-to-end qualification must be repeated for each
 checkpoint/precision and GPU architecture being benchmarked.
 
-### DFlash2
+### Standalone DFlash2 and DSpark
 
 The target retains its own FP8 or NVFP4 projection operands. The drafter loads
 its own config and weights and shares the target's embedding and quantized LM
@@ -85,10 +85,38 @@ in `max_num_tokens`. Bundled DFlash drafter tensors and separate-engine drafting
 not implemented by this target. Keep the drafter's config/quantization intact;
 it does not inherit the target's NVFP4/FP8 weight recipe.
 
-For a bounded check, add `--drafter /path/to/Qwen3.8-27B-DFlash2` to `validate.py`
+DSpark uses the same target hidden-state capture and GDN replay adapter,
+alongside the existing standalone DSpark worker and its Markov head. The
+drafter retains its physical backbone block while the target verifies the
+batch-dependent prefix. For a seven-token DSpark checkpoint:
+
+```yaml
+speculative_config:
+  decoding_type: DSpark
+  speculative_model: /path/to/Qwen3.8-27B-DSpark
+  max_draft_len: 7
+  draft_len_schedule:
+    1: 7
+    2: 3
+    3: 0
+```
+
+This verifies seven drafts at batch one, three at batch two, and none at
+batch three or above. The standalone DSpark path requires BF16 recurrent
+state and at most seven drafts, using the CuTe GDN replay backend. Confidence
+scheduling, acceptance-rate cutoffs and embedded DSpark drafters are declined.
+Its checkpoint block size must match `max_draft_len`; schedule values need not
+match the proposal block size. Reserve verification capacity as for DFlash2.
+While verification is disabled, scheduled DSpark still appends captured target
+features to its context K/V cache so drafting can resume with the complete
+context. It skips the drafter backbone in those steps; context projection and
+cache maintenance still run.
+
+For a bounded check, add `--drafter /path/to/Qwen3.8-27B-DFlash2` or
+`--dspark /path/to/Qwen3.8-27B-DSpark` to `validate.py`
 below. Repeat with `--implementation off` for the V1 DFlash2 target and without
-`--drafter` for ordinary decoding. `--ssm-dtype float32` selects the other
-supported recurrent-state precision. `--chat-template` applies the chat format
+either drafter option for ordinary decoding. For DFlash2, `--ssm-dtype float32`
+selects the other supported recurrent-state precision. `--chat-template` applies the chat format
 with thinking disabled; use the same flag on comparisons. The JSON includes
 speculative iteration statistics and mean acceptance length.
 The component tests cover block verification,
@@ -103,8 +131,20 @@ B200 qualification: 72 routing/component tests passed. With four raw prompts,
 decoding token for token. NVFP4 DFlash2 matched V1 DFlash2 on all four prompts;
 it matched ordinary V2 on two of four. An additional NVFP4 run with FP32
 recurrent state reached the configured 64-token sequence limit successfully.
-DFlash2 has not yet been qualified on full GSM8K or benchmark latency sweeps;
-the retained accuracy and performance results below describe ordinary decoding.
+DFlash2 has not yet been qualified on full GSM8K or benchmark latency sweeps.
+
+DSpark B200 smoke qualification: 403 unit/component tests passed, and both FP8
+and NVFP4 targets ran with V2 required, natural acceptance and CUDA graphs.
+Executor statistics confirmed seven, three and zero verified drafts at batch
+sizes one, two and three, respectively. A surviving 256-token request crossed
+from drafting into zero drafting and back while companion requests arrived and
+finished. The drafter backbone block remained seven positions wide. Against
+ordinary greedy decoding, 6/9 FP8 and 2/9 NVFP4 short-request outputs matched
+token for token; the longer outputs also differed. These smoke checks establish
+execution and schedule coverage, not accuracy parity or a performance gain.
+DSpark has not been qualified on full GSM8K or on Rubin hardware. Local logs,
+outputs and the qualification summary are in `tmp/qwen27b-dspark-20261209/`.
+The ordinary-decoding and native-MTP results below do not qualify DSpark.
 
 ## Native MTP
 

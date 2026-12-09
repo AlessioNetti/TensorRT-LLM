@@ -27,20 +27,34 @@ def main() -> None:
     parser.add_argument("--kv-dtype", choices=("auto", "fp8"), default="auto")
     drafting = parser.add_mutually_exclusive_group()
     drafting.add_argument("--drafter", help="Standalone DFlash2 checkpoint")
+    drafting.add_argument("--dspark", help="Standalone DSpark checkpoint")
     drafting.add_argument("--mtp", action="store_true", help="Embedded native MTP head")
     parser.add_argument("--draft-len", type=int, default=7)
     parser.add_argument(
-        "--draft-schedule", type=json.loads, help="MTP batch-size thresholds to draft lengths"
+        "--draft-schedule",
+        type=json.loads,
+        help="MTP/DSpark batch-size thresholds to verification draft lengths",
     )
     parser.add_argument("--ssm-dtype", choices=("bfloat16", "float32"), default="bfloat16")
     parser.add_argument("--chat-template", action="store_true")
     args = parser.parse_args()
     speculative_config = None
-    if args.drafter:
+    if args.dspark:
+        from tensorrt_llm.llmapi import DSparkDecodingConfig
+
+        speculative_config = DSparkDecodingConfig(
+            speculative_model=args.dspark,
+            max_draft_len=args.draft_len,
+            draft_len_schedule=args.draft_schedule,
+        )
+    elif args.drafter:
         from tensorrt_llm.llmapi import DFlashDecodingConfig
 
+        if args.draft_schedule is not None:
+            parser.error("--draft-schedule requires --mtp or --dspark")
         speculative_config = DFlashDecodingConfig(
-            speculative_model=args.drafter, max_draft_len=args.draft_len
+            speculative_model=args.drafter,
+            max_draft_len=args.draft_len,
         )
     elif args.mtp:
         from tensorrt_llm.llmapi import MTPDecodingConfig
@@ -48,6 +62,8 @@ def main() -> None:
         speculative_config = MTPDecodingConfig(
             max_draft_len=args.draft_len, draft_len_schedule=args.draft_schedule
         )
+    elif args.draft_schedule is not None:
+        parser.error("--draft-schedule requires --mtp or --dspark")
     prompts = [
         "The capital of France is",
         "What is 2 + 2?",
@@ -90,7 +106,9 @@ def main() -> None:
         data = dict(
             implementation=args.implementation,
             drafter=args.drafter,
+            dspark=args.dspark,
             mtp=args.mtp,
+            draft_len_schedule=args.draft_schedule,
             max_draft_len=args.draft_len if speculative_config else None,
             seconds=elapsed,
             results=[
