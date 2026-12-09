@@ -138,7 +138,7 @@ specialize the active width; live recurrent histories survive bucket changes.
 `max_concurrency` is also supported through its translation to a batch-size
 schedule. Acceptance-rate cutoffs remain declined.
 
-Scheduling currently requires SM100/103, BF16 recurrent state, at most seven
+Scheduling currently requires SM100/103/107, BF16 recurrent state, at most seven
 drafts, and the GDN MTP replay backend. Cached Triton replay and FlashInfer ring
 replay retain their fixed-width restrictions and reject schedules explicitly.
 Reserve at least `max_batch_size * (max_draft_len + 1)`
@@ -152,7 +152,32 @@ runs as part of target verification.
 This route accepts embedded linear MTP-Eagle only; vanilla MTP, dynamic trees,
 replacement heads and alternate draft LM-head dtypes are declined explicitly.
 For a bounded check, pass `--mtp --draft-len 3 --chat-template` to `validate.py`.
-Ordinary decoding and standalone DFlash2 retain their existing paths.
+Native MTP and standalone DFlash2 share the target's speculative GDN adapter;
+ordinary decoding retains its existing update path.
+
+### Rubin CuTe replay enablement
+
+The shared `is_sm_100f()` predicate includes SM107, so the existing BF16 CuTe
+GDN MTP replay eligibility already admits Rubin. This prototype also admits
+batch-dependent schedules on SM107. The shared cache manager and memory-budget
+selection remain unchanged; no model-specific architecture override or extra
+YAML flag is required. Existing geometry, dtype and maximum-width requirements
+still apply. Ordinary decoding keeps its FlashInfer update path.
+
+SM107 initially uses stream-ordered launches without PDL. The SM100/103 replay
+kernel's PDL shared-memory padding is a residency policy that has not been
+qualified for Rubin's shared-memory capacity; Blackwell keeps its existing PDL
+policy. Kernel arithmetic and replay-buffer layouts are unchanged.
+
+The SM107 replay variants for all active widths 1–8 and the 48-layer commit
+kernel cross-compile with CUDA 13.4 and the installed CuTe DSL. The compile-only
+probe never executes these binaries on B200. These results establish compiler
+coverage, not Rubin numerical correctness or performance; both require a Rubin
+allocation. The replay/commit suite can run on SM107 when one is available.
+On B200, the focused suites and the nine-case shared-family and launch-policy
+checks pass. Fixed-length NVFP4 MTP retains exact token equality on the four
+qualification prompts. Compile reports and local qualification artifacts are under
+`tmp/qwen27b-rubin-replay-20261209/`.
 
 ### Batch-dependent schedule qualification
 

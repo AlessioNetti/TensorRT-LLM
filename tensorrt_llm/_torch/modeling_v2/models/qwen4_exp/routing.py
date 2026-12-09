@@ -90,13 +90,12 @@ def route_dense_27b(
                     "dense 27B MTP supports batch-dependent schedules, not acceptance-rate cutoffs"
                 )
             if spec.draft_len_schedule is not None and (
-                compute_capability not in ((10, 0), (10, 3))
-                or spec.max_draft_len > 7
+                spec.max_draft_len > 7
                 or getattr(model_config.quant_config, "mamba_ssm_cache_dtype", None)
                 not in (None, "bfloat16")
             ):
                 raise NoTarget(
-                    "dense 27B MTP schedules require SM100/103, BF16 recurrent state and at most 7 drafts"
+                    "dense 27B MTP schedules require BF16 recurrent state and at most 7 drafts"
                 )
             if (
                 spec.use_mtp_vanilla
