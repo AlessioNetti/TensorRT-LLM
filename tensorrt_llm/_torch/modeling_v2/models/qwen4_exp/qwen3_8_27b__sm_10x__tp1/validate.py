@@ -29,6 +29,9 @@ def main() -> None:
     drafting.add_argument("--drafter", help="Standalone DFlash2 checkpoint")
     drafting.add_argument("--mtp", action="store_true", help="Embedded native MTP head")
     parser.add_argument("--draft-len", type=int, default=7)
+    parser.add_argument(
+        "--draft-schedule", type=json.loads, help="MTP batch-size thresholds to draft lengths"
+    )
     parser.add_argument("--ssm-dtype", choices=("bfloat16", "float32"), default="bfloat16")
     parser.add_argument("--chat-template", action="store_true")
     args = parser.parse_args()
@@ -42,7 +45,9 @@ def main() -> None:
     elif args.mtp:
         from tensorrt_llm.llmapi import MTPDecodingConfig
 
-        speculative_config = MTPDecodingConfig(max_draft_len=args.draft_len)
+        speculative_config = MTPDecodingConfig(
+            max_draft_len=args.draft_len, draft_len_schedule=args.draft_schedule
+        )
     prompts = [
         "The capital of France is",
         "What is 2 + 2?",

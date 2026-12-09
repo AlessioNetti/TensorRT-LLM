@@ -118,9 +118,29 @@ speculative_config:
   max_draft_len: 3
 ```
 
-`max_draft_len` is tunable between runs. GDN replay requires a fixed verification
-width, so this route declines `draft_len_schedule`, `max_concurrency` and the
-acceptance-rate cutoff instead of failing later during CUDA-graph capture.
+`max_draft_len` is tunable between runs. Batch-dependent draft lengths use the
+existing `draft_len_schedule` option, for example:
+
+```yaml
+speculative_config:
+  decoding_type: MTP
+  max_draft_len: 3
+  draft_len_schedule:
+    1: 3
+    8: 1
+    64: 0
+```
+
+Keys are inclusive batch-size upper bounds: this example drafts three tokens
+at batch 1, one at batches 2–8, and none above 8. Each batch uses one common
+draft length. Storage remains allocated for the maximum width and CUDA graphs
+specialize the active width; live recurrent histories survive bucket changes.
+`max_concurrency` is also supported through its translation to a batch-size
+schedule. Acceptance-rate cutoffs remain declined.
+
+Scheduling currently requires SM100/103, BF16 recurrent state, at most seven
+drafts, and the GDN MTP replay backend. Cached Triton replay and FlashInfer ring
+replay retain their fixed-width restrictions and reject schedules explicitly.
 Reserve at least `max_batch_size * (max_draft_len + 1)`
 verification tokens in `max_num_tokens`. The native `mtp.*` tensors must be
 present in the target checkpoint. Their own quantization is preserved: the
@@ -133,6 +153,30 @@ This route accepts embedded linear MTP-Eagle only; vanilla MTP, dynamic trees,
 replacement heads and alternate draft LM-head dtypes are declined explicitly.
 For a bounded check, pass `--mtp --draft-len 3 --chat-template` to `validate.py`.
 Ordinary decoding and standalone DFlash2 retain their existing paths.
+
+### Batch-dependent schedule qualification
+
+On B200, the focused V2 and shared GDN suites pass 281 tests. The scheduled
+replay test covers active verification widths 1–4 in maximum-width-eight storage,
+the model's 3:1 value/key-head ratio, history rollover, partial rejection,
+separate replay/state slots, both state-addressing layouts and CUDA-graph replay.
+The cache-manager regression also checks that zero-draft steps commit their
+single target token through the shared worker's existing hook.
+
+Both NVFP4 and block-FP8 checkpoints passed batch waves `1, 2, 3, 2, 1` with
+`draft_len_schedule: {1: 3, 2: 1, 3: 0}`. A separate 256-token streamed request
+remained alive while companion requests entered and left twice. Runtime stats
+confirmed exactly three, one and zero draft tokens for batches one, two and three.
+Zero-draft and resumed-speculation outputs were checked after adding the state
+commit hook. Fixed-length NVFP4 MTP retained exact token equality on all four
+48-token qualification prompts from the committed implementation.
+
+Drivers, runtime statistics, generated text and the source hashes are saved in
+`tmp/qwen27b-mtp-schedule-20261209/summary.json` and neighboring artifacts. For
+example, `generate.py --schedule --model <checkpoint> --output <json>` runs the
+batch waves and long-lived-request check. These are local QA artifacts; no new
+GSM8K accuracy or performance sweep was run for scheduling. The measurements
+below qualify fixed draft length three.
 
 ### MTP qualification
 

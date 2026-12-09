@@ -86,7 +86,11 @@ GDN_MTP_REPLAY_HISTORY_SIZE = 16
 
 
 class ReplayStateUpdateMetadata(NamedTuple):
-    """Shared tensors and fixed sizes for replay state updates."""
+    """Shared tensors and allocated sizes for replay state updates.
+
+    ``replay_step_width`` is the maximum candidate capacity. GDN MTP replay
+    accepts smaller active widths; fixed-width replay backends require equality.
+    """
 
     prev_num_accepted_tokens: torch.Tensor
     cache_buf_idx: torch.Tensor
@@ -318,6 +322,8 @@ class GDNReplayState:
     replay slots the manager hands to the kernels.
     """
 
+    supports_dynamic_draft_len = False
+
     def __init__(self, tokens_per_gen_step: int, use_flashinfer_ring: bool = False) -> None:
         self._ssm_states: tuple[torch.Tensor, ...] = ()
         self._conv_states: tuple[torch.Tensor, ...] = ()
@@ -378,6 +384,12 @@ class GDNReplayState:
     def validate(self, context: MambaStateLayout) -> None:
         if context.spec_config is None:
             raise ValueError("GDN replay requires speculative decoding")
+        if (
+            context.mamba_pp_layers
+            and getattr(context.spec_config, "draft_len_schedule", None) is not None
+            and not self.supports_dynamic_draft_len
+        ):
+            raise ValueError("GDN draft-length schedules require the BF16 GDN MTP replay backend")
         if context.n_groups_per_rank <= 0 and context.mamba_pp_layers:
             raise ValueError("GDN replay requires at least one state group per rank")
 
@@ -804,6 +816,8 @@ class GDNMtpReplayState(GDNReplayState):
     advances every layer's Conv window and history length and, when the
     history fills, folds it into the recurrent checkpoint.
     """
+
+    supports_dynamic_draft_len = True
 
     def __init__(self, tokens_per_gen_step: int) -> None:
         if not 1 <= tokens_per_gen_step <= 8:
@@ -1568,6 +1582,12 @@ class Qwen35HybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV2)
     @property
     def use_gdn_mtp_replay(self) -> bool:
         return isinstance(self._speculative_state, GDNMtpReplayState)
+
+    @property
+    @override
+    def commits_every_generation_step(self) -> bool:
+        """Commit the target token even when the schedule selects zero drafts."""
+        return self.use_gdn_mtp_replay
 
 
 def get_gdn_cache_params(config, *, spec_config=None, quant_config=None):

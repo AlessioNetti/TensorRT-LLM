@@ -94,16 +94,34 @@ def test_dense_refuses_other_mtp_modes(option: str) -> None:
 @pytest.mark.parametrize(
     "options",
     [
-        {"draft_len_schedule": {1: 3, 2: 0}},
+        {"draft_len_schedule": {1: 3, 2: 1, 3: 0}},
         {"max_concurrency": 2},
-        {"acceptance_rate_window_size": 10, "acceptance_rate_threshold": 0.2},
     ],
 )
-def test_dense_refuses_runtime_mtp_width_changes(options: dict) -> None:
+def test_dense_batch_dependent_mtp_route(options: dict) -> None:
     config, args = _deployment()
     config.spec_config = MTPDecodingConfig(max_draft_len=3, **options)
-    with pytest.raises(NoTarget, match="fixed draft length"):
+    assert route_dense_27b(config, args, (10, 0)).__name__ == "ModelingV2Qwen3827BSm10xTp1"
+
+
+def test_dense_refuses_acceptance_rate_cutoff() -> None:
+    config, args = _deployment()
+    config.spec_config = MTPDecodingConfig(
+        max_draft_len=3, acceptance_rate_window_size=10, acceptance_rate_threshold=0.2
+    )
+    with pytest.raises(NoTarget, match="acceptance-rate cutoffs"):
         route_dense_27b(config, args, (10, 0))
+
+
+@pytest.mark.parametrize("change", ["state", "width", "gpu"])
+def test_dense_refuses_unsupported_mtp_schedule_backend(change: str) -> None:
+    config, args = _deployment()
+    width = 8 if change == "width" else 3
+    if change == "state":
+        config.quant_config.mamba_ssm_cache_dtype = "float32"
+    config.spec_config = MTPDecodingConfig(max_draft_len=width, draft_len_schedule={1: width})
+    with pytest.raises(NoTarget, match="BF16 recurrent state and at most 7 drafts"):
+        route_dense_27b(config, args, (10, 7) if change == "gpu" else (10, 0))
 
 
 @pytest.mark.parametrize("variant,layers", [(1, [5]), (2, None), (2, [-1]), (2, [64])])

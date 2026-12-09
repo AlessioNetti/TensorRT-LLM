@@ -1700,9 +1700,9 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         assert replay_metadata is not None, (
             "GDN replay enabled but replay metadata was not allocated."
         )
-        assert draft_token_num == replay_metadata.replay_step_width, (
-            "GDN replay does not support dynamic draft length: "
-            f"{draft_token_num} != {replay_metadata.replay_step_width}"
+        assert 1 <= draft_token_num <= replay_metadata.replay_step_width, (
+            "GDN MTP replay active width exceeds allocated capacity: "
+            f"{draft_token_num} > {replay_metadata.replay_step_width}"
         )
         if gdn_mtp_replay is None:
             raise RuntimeError("GDN MTP replay requires CUTLASS DSL")
@@ -1733,7 +1733,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             A_log=self.A_log,
             dt_bias=self.dt_bias,
             output=output,
-            candidate_x=layer_cache.intermediate_conv_window[:num_decodes],
+            candidate_x=layer_cache.intermediate_conv_window[:num_decodes, :draft_token_num],
+            history_window=replay_metadata.replay_history_size,
         )
         return output
 

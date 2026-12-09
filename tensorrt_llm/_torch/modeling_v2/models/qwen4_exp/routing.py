@@ -85,10 +85,18 @@ def route_dense_27b(
     spec = model_config.spec_config
     if spec is not None:
         if isinstance(spec, MTPDecodingConfig):
-            if spec.draft_len_schedule is not None or spec.acceptance_rate_window_size:
+            if spec.acceptance_rate_window_size:
                 raise NoTarget(
-                    "dense 27B GDN replay requires a fixed draft length; "
-                    "draft_len_schedule, max_concurrency and acceptance-rate cutoffs are unsupported"
+                    "dense 27B MTP supports batch-dependent schedules, not acceptance-rate cutoffs"
+                )
+            if spec.draft_len_schedule is not None and (
+                compute_capability not in ((10, 0), (10, 3))
+                or spec.max_draft_len > 7
+                or getattr(model_config.quant_config, "mamba_ssm_cache_dtype", None)
+                not in (None, "bfloat16")
+            ):
+                raise NoTarget(
+                    "dense 27B MTP schedules require SM100/103, BF16 recurrent state and at most 7 drafts"
                 )
             if (
                 spec.use_mtp_vanilla
