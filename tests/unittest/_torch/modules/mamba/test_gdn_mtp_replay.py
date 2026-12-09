@@ -499,8 +499,9 @@ def test_gdn_mtp_commit_matches_reference(
 
 
 @pytest.mark.parametrize("indirect", [False, True], ids=["affine", "indirect"])
+@pytest.mark.parametrize("padding_kib", [0, 80, 128])
 @torch.inference_mode()
-def test_batch_scheduled_replay_and_commit(indirect: bool) -> None:
+def test_batch_scheduled_replay_and_commit(indirect: bool, padding_kib: int, monkeypatch) -> None:
     """Change batch-dependent widths across graph replays without resetting history.
 
     Maximum-sized candidates retain NaN padding. The sequence crosses history
@@ -512,6 +513,11 @@ def test_batch_scheduled_replay_and_commit(indirect: bool) -> None:
         gdn_mtp_commit,
     )
     from tensorrt_llm._torch.custom_ops.cute_dsl_gdn_mtp_replay import gdn_mtp_replay
+
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.custom_ops.cute_dsl_gdn_mtp_replay._pdl_smem_pad",
+        lambda: padding_kib * 1024,
+    )
 
     torch.manual_seed(19)
     layers, slots, replay_slots, max_batch, max_width = 2, 5, 6, 4, 8

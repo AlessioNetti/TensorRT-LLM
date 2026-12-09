@@ -514,7 +514,7 @@ class Dense27BCore(DecoderModel):
             for module in layer.modules():
                 if isinstance(module, Projection):
                     module.fp8_dispatcher = self.fp8_dispatcher
-        self.dual_input_norm = torch.cuda.get_device_capability() == (10, 0)
+        self.dual_input_norm = torch.cuda.get_device_capability() in ((10, 0), (10, 7))
         if self.dual_input_norm:
             for layer, following in zip(self.layers, self.layers[1:]):
                 projection = following.qkvz if following.linear else following.qkv

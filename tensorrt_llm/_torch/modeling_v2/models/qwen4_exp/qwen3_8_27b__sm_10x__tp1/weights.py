@@ -201,7 +201,7 @@ class Projection(nn.Module):
                     6144,
                 )
                 and device.type == "cuda"
-                and torch.cuda.get_device_capability(device) == (10, 0)
+                and torch.cuda.get_device_capability(device) in ((10, 0), (10, 7))
             )
         elif self.algo == QuantAlgo.NVFP4:
             inputs = [read(name + ".input_scale").float().reshape(1) for name in self.names]
@@ -220,7 +220,7 @@ class Projection(nn.Module):
             )
             self.weight_scale = nn.Parameter(swizzled, requires_grad=False)
             if (self.out_features, self.columns) == (34816, 5120) and (
-                torch.cuda.get_device_capability(device) == (10, 0)
+                torch.cuda.get_device_capability(device) in ((10, 0), (10, 7))
             ):
                 half = self.out_features // 2
                 order = (
@@ -244,7 +244,7 @@ class Projection(nn.Module):
             self.alpha = inputs[0] * globals_[0]
             self.small_n_decode = (
                 device.type == "cuda"
-                and torch.cuda.get_device_capability(device) == (10, 0)
+                and torch.cuda.get_device_capability(device) in ((10, 0), (10, 7))
                 and (self.out_features, self.columns) in ((34816, 5120), (5120, 17408))
             )
         else:

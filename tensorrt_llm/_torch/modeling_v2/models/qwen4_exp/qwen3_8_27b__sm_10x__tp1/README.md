@@ -6,8 +6,8 @@
 This opt-in ModelCore owns the text decoder's weights and forward, and reuses
 native operators and a Triton input-normalization fusion. It targets the published 64-layer, 5120-hidden dense model
 on SM100, SM103 and SM107 with TP1/PP1/CP1. The current experimental
-decode fusions and NVFP4 tile changes are enabled on SM100; other admitted
-architectures retain the existing-operator path.
+decode fusions and NVFP4 tile changes are enabled on SM100 and SM107; SM103
+retains the existing-operator path for these specializations.
 
 The forward combines qkv/z and a/b projections at load time. At up to 32 rows,
 per-tensor FP8 projections are autotuned against existing small-batch kernels.
@@ -22,7 +22,7 @@ directly for the output projection.
 
 The dense MLP concatenates gate/up projections. Native NVFP4 execution fuses
 post-attention residual addition, norm and input quantization, then fuses
-SwiGLU and down-projection input quantization. For 33–64 rows on SM100, the native FC1 + SwiGLU + FP4-output fusion bypasses
+SwiGLU and down-projection input quantization. For 33–64 rows on SM100/SM107, the native FC1 + SwiGLU + FP4-output fusion bypasses
 the intermediate BF16 gate/up tensor and separate activation launch. Its
 interleaved up/gate weights and scales are prepared at load time; the original
 operands remain available for other row counts. The partial-row specialization
@@ -164,20 +164,42 @@ selection remain unchanged; no model-specific architecture override or extra
 YAML flag is required. Existing geometry, dtype and maximum-width requirements
 still apply. Ordinary decoding keeps its FlashInfer update path.
 
-SM107 initially uses stream-ordered launches without PDL. The SM100/103 replay
-kernel's PDL shared-memory padding is a residency policy that has not been
-qualified for Rubin's shared-memory capacity; Blackwell keeps its existing PDL
-policy. Kernel arithmetic and replay-buffer layouts are unchanged.
+SM107 uses the same PDL grid-size policy as SM100/103. The default additional
+shared-memory padding remains 80 KiB. Residency is a performance choice:
+correctness does not require one CTA per SM. To increase padding for a
+one-CTA-per-SM experiment on Rubin, set this before starting the process:
 
-The SM107 replay variants for all active widths 1–8 and the 48-layer commit
-kernel cross-compile with CUDA 13.4 and the installed CuTe DSL. The compile-only
-probe never executes these binaries on B200. These results establish compiler
-coverage, not Rubin numerical correctness or performance; both require a Rubin
-allocation. The replay/commit suite can run on SM107 when one is available.
-On B200, the focused suites and the nine-case shared-family and launch-policy
-checks pass. Fixed-length NVFP4 MTP retains exact token equality on the four
-qualification prompts. Compile reports and local qualification artifacts are under
-`tmp/qwen27b-rubin-replay-20261209/`.
+```bash
+export TRTLLM_GDN_MTP_PDL_SMEM_PAD_KB=128
+```
+
+The value is a nonnegative integer in KiB, read once on the first PDL replay.
+It applies to the shared TRT-LLM CuTe GDN replay kernel, including other models
+that select it; it does not configure FlashInfer. Padding is part of the JIT
+cache key and is unused for non-PDL launches. Oversized values remain subject
+to the GPU's per-CTA shared-memory limit. Kernel arithmetic and replay-buffer
+layouts are unchanged.
+
+This V2 target also enables fused BF16/FP8 input normalization, the FP32 NVFP4
+down-projection chain, small-row NVFP4 MLP tactics, the 33–64-row NVFP4 FC1
+fusion, and the single-row FP8 GDN output GEMV on SM107. The shared per-tensor
+FP8 warp-MMA dispatcher's SM100/103 restriction is unchanged. SM107 execution
+and performance qualification still require a Rubin allocation; compile-only
+coverage and B200 tests do not establish numerical correctness on Rubin.
+The catalog's `ARCHS` sets continue to record numerical qualification on B200.
+
+SM107 compilation covers replay widths 1–8 with padding values 0, 80 and
+128 KiB, the 48-layer commit kernel, and the FC1 fusion at 33 and 64 rows.
+All 27 generated binaries are verified as SM107 using `cuobjdump`; the
+compile-only probes never execute them on B200. This establishes compiler
+coverage, not Rubin numerical correctness or performance.
+
+On B200, 305 focused tests pass. Coverage includes scheduled replay and commit
+with all three padding values and weight loading under simulated SM107
+capability followed by numerical and graph-replay checks of the FP8 GEMV and
+NVFP4 FC1 fusion on B200. Static checks match all 108 registered mock interfaces
+and report no Pyrefly diagnostics. Local qualification artifacts are under
+`tmp/qwen27b-rubin-enablement-20261209/`.
 
 ### Batch-dependent schedule qualification
 

@@ -433,8 +433,9 @@ def test_nvfp4_decode_split_down(rows: int) -> None:
 
 
 @pytest.mark.parametrize("rows", [33, 64])
+@pytest.mark.parametrize("load_capability", [(10, 0), (10, 7)])
 @torch.inference_mode()
-def test_nvfp4_fused_decode_mlp(rows: int) -> None:
+def test_nvfp4_fused_decode_mlp(rows: int, load_capability, monkeypatch) -> None:
     """The native FC1 fusion handles paired scales, partial rows and graph replay."""
     from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
     from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
@@ -464,11 +465,14 @@ def test_nvfp4_fused_decode_mlp(rows: int) -> None:
         source[name + ".weight_scale"] = scale[index * n // 2 : (index + 1) * n // 2]
         source[name + ".input_scale"] = torch.tensor([0.1], device="cuda")
         source[name + ".weight_scale_2"] = torch.tensor([0.01], device="cuda")
-    projection.load(source, set())
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.cuda, "get_device_capability", lambda *args: load_capability)
+        projection.load(source, set())
     block = DenseBlock.__new__(DenseBlock)
     torch.nn.Module.__init__(block)
     block.gate_up, block.down = projection, PackedDown()
     assert projection.swiglu_weight is not None
+    assert projection.small_n_decode
     data = torch.randint(0, 256, (rows, k // 2), dtype=torch.uint8, device="cuda")
     raw_scale = (torch.rand(128, k // 16, device="cuda") * 1.75 + 0.25).to(torch.float8_e4m3fn)
     packed_scale = torch.ops.trtllm.block_scale_interleave(raw_scale.view(torch.uint8))
@@ -497,8 +501,9 @@ def test_nvfp4_fused_decode_mlp(rows: int) -> None:
         assert fused_error <= unfused_error * 1.02
 
 
+@pytest.mark.parametrize("load_capability", [(10, 0), (10, 7)])
 @torch.inference_mode()
-def test_fp8_decode_output_gemv() -> None:
+def test_fp8_decode_output_gemv(load_capability, monkeypatch) -> None:
     """The CUDA-core GEMV preserves FP8 projection scales across graph replays."""
     from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
 
@@ -510,7 +515,9 @@ def test_fp8_decode_output_gemv() -> None:
         name + ".weight_scale": torch.tensor([0.05], device="cuda"),
         name + ".input_scale": torch.tensor([0.1], device="cuda"),
     }
-    projection.load(source, set())
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.cuda, "get_device_capability", lambda *args: load_capability)
+        projection.load(source, set())
     assert projection.fp8_output_gemv
     x = torch.randn(1, 6144, device="cuda", dtype=torch.bfloat16) * 0.2
     q = (x.float() / projection.input_scale).clamp(-448, 448).to(torch.float8_e4m3fn)

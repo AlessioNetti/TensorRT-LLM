@@ -49,10 +49,11 @@ def test_shared_replay_family_includes_rubin(monkeypatch, sm, state_dtype, width
     [
         ((10, 0), 48, True),
         ((10, 0), 149, False),
-        ((10, 7), 48, False),
+        ((10, 7), 48, True),
+        ((10, 7), 149, False),
     ],
 )
-def test_rubin_replay_uses_stream_ordering(monkeypatch, capability, ctas, expected):
+def test_replay_pdl_grid_limit(monkeypatch, capability, ctas, expected):
     from tensorrt_llm._torch.custom_ops.cute_dsl_gdn_mtp_replay import _use_pdl
 
     monkeypatch.setattr(
@@ -63,3 +64,31 @@ def test_rubin_replay_uses_stream_ordering(monkeypatch, capability, ctas, expect
         ),
     )
     assert _use_pdl(ctas, torch.device("cuda:0")) is expected
+
+
+@pytest.mark.parametrize("value,expected", [(None, 81920), ("128", 131072), ("0", 0)])
+def test_replay_pdl_padding_override(monkeypatch, value, expected):
+    from tensorrt_llm._torch.custom_ops.cute_dsl_gdn_mtp_replay import _pdl_smem_pad
+
+    if value is None:
+        monkeypatch.delenv("TRTLLM_GDN_MTP_PDL_SMEM_PAD_KB", raising=False)
+    else:
+        monkeypatch.setenv("TRTLLM_GDN_MTP_PDL_SMEM_PAD_KB", value)
+    _pdl_smem_pad.cache_clear()
+    try:
+        assert _pdl_smem_pad() == expected
+    finally:
+        _pdl_smem_pad.cache_clear()
+
+
+@pytest.mark.parametrize("value", ["-1", "1.5", "invalid"])
+def test_replay_pdl_padding_rejects_invalid_values(monkeypatch, value):
+    from tensorrt_llm._torch.custom_ops.cute_dsl_gdn_mtp_replay import _pdl_smem_pad
+
+    monkeypatch.setenv("TRTLLM_GDN_MTP_PDL_SMEM_PAD_KB", value)
+    _pdl_smem_pad.cache_clear()
+    try:
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            _pdl_smem_pad()
+    finally:
+        _pdl_smem_pad.cache_clear()

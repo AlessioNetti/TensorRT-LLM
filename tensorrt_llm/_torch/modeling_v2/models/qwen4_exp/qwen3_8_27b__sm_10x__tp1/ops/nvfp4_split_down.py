@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""NVFP4 MLP down projection with FP32 split-K reduction on SM100."""
+"""NVFP4 MLP down projection with FP32 split-K reduction."""
 
 from __future__ import annotations
 

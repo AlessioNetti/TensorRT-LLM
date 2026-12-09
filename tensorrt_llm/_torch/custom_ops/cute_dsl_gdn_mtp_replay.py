@@ -3,7 +3,9 @@
 """Single-launch BF16 fusion of depthwise causal Conv4 + SiLU + Q/K norm,
 gating, GDN state reconstruction, and MTP replay recurrence."""
 
+import functools
 import math
+import os
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -25,17 +27,24 @@ RROWS = 64
 APAD = KDIM + 8  # bf16 row pitch of the A / X tiles
 
 _CACHE = {}
-# Dynamic shared memory that keeps a PDL launch at one CTA per SM.
-PDL_SMEM_PAD = 80 * 1024
+
+
+@functools.cache
+def _pdl_smem_pad() -> int:
+    """Read the optional PDL shared-memory padding, in KiB, once per process."""
+    value = os.environ.get("TRTLLM_GDN_MTP_PDL_SMEM_PAD_KB", "80")
+    try:
+        kib = int(value)
+    except ValueError as exc:
+        raise ValueError("TRTLLM_GDN_MTP_PDL_SMEM_PAD_KB must be a nonnegative integer") from exc
+    if kib < 0:
+        raise ValueError("TRTLLM_GDN_MTP_PDL_SMEM_PAD_KB must be a nonnegative integer")
+    return kib * 1024
 
 
 def _use_pdl(num_ctas: int, device: torch.device) -> bool:
-    """Launch as a PDL dependent only when the whole grid fits in one wave."""
+    """Use PDL for grids no larger than the device's SM count."""
     properties = torch.cuda.get_device_properties(device)
-    # The shared-memory padding enforces the SM100/103 residency policy. SM107
-    # uses stream ordering until that policy is qualified for its larger SMEM.
-    if (properties.major, properties.minor) == (10, 7):
-        return False
     return num_ctas <= properties.multi_processor_count
 
 
@@ -77,6 +86,7 @@ def _fused_kernel(
     HGSS: cutlass.Constexpr,  # history_G replay-slot stride
     USE_I64: cutlass.Constexpr,
     PDL: cutlass.Constexpr,
+    PDL_PAD: cutlass.Constexpr,
 ):
     f32 = cutlass.Float32
     bf16 = cutlass.BFloat16
@@ -128,10 +138,9 @@ def _fused_kernel(
     sDD = cute.make_tensor(pGate + HMAX + 2 * T, cute.make_layout((T,), stride=(1,)))
     sW = cute.make_tensor(pGate + HMAX + 3 * T, cute.make_layout((T, T), stride=(T, 1)))
     pBar = alloc.allocate_array(cutlass.Int64, 1, byte_alignment=8)
-    if cutlass.const_expr(PDL):
-        # A PDL launch can start while the previous kernel still holds SMs; keep
-        # the early CTAs spread one per SM instead of stacked on the idle ones.
-        alloc.allocate_array(cutlass.Uint8, PDL_SMEM_PAD, byte_alignment=16)
+    if cutlass.const_expr(PDL and PDL_PAD > 0):
+        # Padding controls residency while the producer still occupies SMs.
+        alloc.allocate_array(cutlass.Uint8, PDL_PAD, byte_alignment=16)
 
     if tid == 0:
         prims.mbarrier_init(pBar, 1)
@@ -611,6 +620,7 @@ def _launch(
     HGSS: cutlass.Constexpr,
     USE_I64: cutlass.Constexpr,
     PDL: cutlass.Constexpr,
+    PDL_PAD: cutlass.Constexpr,
     stream: cuda.CUstream,
 ):
     B = mIdx.shape[0]
@@ -651,6 +661,7 @@ def _launch(
         HGSS,
         USE_I64,
         PDL,
+        PDL_PAD,
     ).launch(grid=(HV, B, 1), block=(KDIM, 1, 1), stream=stream, use_pdl=PDL)
 
 
@@ -821,8 +832,10 @@ def gdn_mtp_replay(
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
     pdl = _use_pdl(B * HV, output.device)
+    pdl_pad = _pdl_smem_pad() if pdl else 0
     key = (
         pdl,
+        pdl_pad,
         S,
         T,
         H,
@@ -871,6 +884,7 @@ def gdn_mtp_replay(
             history_G.stride(0),
             use_i64,
             pdl,
+            pdl_pad,
             stream,
         )
         _CACHE[key] = fn
