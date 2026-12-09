@@ -38,8 +38,8 @@ CUDA-core GEMV on SM100. Padded forwards retain the original path. Both use the 
 attention backend. Backend selection, including
 FlashInfer TRTLLM-gen, follows the normal runtime capabilities.
 
-Only BF16-activation text inference is admitted, with ordinary decoding or
-one-engine DFlash2 using a standalone drafter checkpoint, without LoRA or prefix
+Only BF16-activation text inference is admitted, with ordinary decoding, native
+linear MTP-Eagle or one-engine DFlash2 using a standalone drafter checkpoint, without LoRA or prefix
 block reuse. The checkpoint must have the exact admitted geometry, RoPE and
 gating. Projection operands support BF16, per-tensor FP8, block FP8 and NVFP4;
 NVFP4 concatenation uses identical global scales and preserves the packed
@@ -81,7 +81,7 @@ speculative_config:
 The example drafter has block size 8; use the checkpoint's block size minus one
 for `max_draft_len`. Capture layers and DFlash2 identification come from its
 config. Reserve at least `max_batch_size * (max_draft_len + 1)` target tokens
-in `max_num_tokens`. Native MTP, bundled drafter tensors and separate-engine drafting are
+in `max_num_tokens`. Bundled DFlash drafter tensors and separate-engine drafting are
 not implemented by this target. Keep the drafter's config/quantization intact;
 it does not inherit the target's NVFP4/FP8 weight recipe.
 
@@ -105,6 +105,79 @@ it matched ordinary V2 on two of four. An additional NVFP4 run with FP32
 recurrent state reached the configured 64-token sequence limit successfully.
 DFlash2 has not yet been qualified on full GSM8K or benchmark latency sweeps;
 the retained accuracy and performance results below describe ordinary decoding.
+
+## Native MTP
+
+The embedded Qwen prediction head uses the existing one-engine MTP-Eagle worker,
+Qwen MTP layer, attention implementation and recurrent-state recovery. The single
+trained head is reused for each draft position. Enable it with:
+
+```yaml
+speculative_config:
+  decoding_type: MTP
+  max_draft_len: 3
+```
+
+`max_draft_len` is tunable between runs. GDN replay requires a fixed verification
+width, so this route declines `draft_len_schedule`, `max_concurrency` and the
+acceptance-rate cutoff instead of failing later during CUDA-graph capture.
+Reserve at least `max_batch_size * (max_draft_len + 1)`
+verification tokens in `max_num_tokens`. The native `mtp.*` tensors must be
+present in the target checkpoint. Their own quantization is preserved: the
+reference NVFP4 target has a BF16 MTP head, while the FP8 target includes block
+FP8 head projections. The embedding and native quantized LM head are shared.
+Target layers remain separate from the draft layer, so draft computation never
+runs as part of target verification.
+
+This route accepts embedded linear MTP-Eagle only; vanilla MTP, dynamic trees,
+replacement heads and alternate draft LM-head dtypes are declined explicitly.
+For a bounded check, pass `--mtp --draft-len 3 --chat-template` to `validate.py`.
+Ordinary decoding and standalone DFlash2 retain their existing paths.
+
+### MTP qualification
+
+On B200, all 84 focused routing/component tests pass. Bounded generation passed
+with the reference NVFP4 checkpoint at draft length 3 and the block-FP8 checkpoint
+at draft length 7, including CUDA graphs. FP8 full-task accuracy remains unqualified.
+
+The reference NVFP4 checkpoint was evaluated on all 1,319 GSM8K questions at C1,
+with greedy decoding, five-shot chat prompts, thinking disabled and natural
+stopping. The matched ordinary-decoding control used identical prompt arguments.
+Both used maximum batch 1, maximum sequence length 8192, maximum token batch 1024,
+chunked prefill, BF16 recurrent state, no prefix reuse, default CUDA graphs and
+autotuning. Startup and two warmup requests were excluded from generation timing.
+
+| Metric | Ordinary decoding | MTP, `max_draft_len: 3` |
+|---|---:|---:|
+| Median request latency | 721.30 ms | 288.79 ms (2.50x faster) |
+| Median decode time per token | 4.777 ms | 1.540 ms (3.10x faster) |
+| Output throughput | 186.31 tokens/s | 467.39 tokens/s (2.51x) |
+| GSM8K flexible exact match | 1187/1319 (89.9924%) | 1185/1319 (89.8408%) |
+| GSM8K strict exact match | 1172/1319 (88.8552%) | 1174/1319 (89.0068%) |
+| Mean of strict/flexible accuracy | 89.4238% | 89.4238% |
+
+MTP averaged 3.5358 decoded tokens per verification step (including the target
+token), accepting 87.7632% of drafted tokens. Flexible accuracy differs by
+-0.1516 percentage points from the paired control; the aggregate is unchanged.
+These C1 accuracy results should be compared with the paired control, not treated
+as a repeat of the earlier batch-64 accuracy qualification. The latency figures
+are for natural-length GSM8K answers, not the ISL100/OSL600 benchmark.
+
+Reproduction drivers, exact source hashes, commands, per-request metrics and
+lm-eval samples are saved in `tmp/qwen27b-mtp-20261209/`. For example, in the
+selected container with this checkout installed:
+
+```bash
+export TRTLLM_CACHE_DIR=/tmp/qwen27b-mtp-cache
+export LLM_MODELS_ROOT=/home/scratch.trt_llm_data_ci/llm-models
+python tmp/qwen27b-mtp-20261209/evaluate_pair.py \
+  --mtp --draft-len 3 --output tmp/qwen27b-mtp-20261209/mtp-k3
+python tmp/qwen27b-mtp-20261209/evaluate_pair.py \
+  --output tmp/qwen27b-mtp-20261209/base
+```
+
+Those drivers and generated results are local artifacts, not versioned test
+fixtures. Override model paths and measurement settings for other deployments.
 
 ## Running
 

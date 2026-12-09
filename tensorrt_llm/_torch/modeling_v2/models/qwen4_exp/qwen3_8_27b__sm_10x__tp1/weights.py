@@ -253,8 +253,20 @@ class Projection(nn.Module):
                 torch.cat([read(name + ".weight_scale_inv").float() for name in self.names])
             )
 
-    def forward(self, x: torch.Tensor | tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
-        """Execute using native operators; a tuple is prequantized NVFP4 data/scales."""
+    def forward(
+        self,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        *,
+        mapping_lm_head_tp: object = None,
+        is_spec_decoding_head: bool = False,
+    ) -> torch.Tensor:
+        """Run native GEMMs, including stock speculative LM-head calls at TP1.
+
+        A tuple contains prequantized NVFP4 data/scales. Speculative heads use
+        the same local full-vocabulary projection as target logits at TP1.
+        """
+        if mapping_lm_head_tp is not None:
+            raise ValueError("The dense TP1 projection does not support an LM-head TP mapping")
         if self.parts:
             if isinstance(x, tuple) or x.dtype == torch.float8_e4m3fn:
                 raise TypeError("Independent projections require unquantized activations")

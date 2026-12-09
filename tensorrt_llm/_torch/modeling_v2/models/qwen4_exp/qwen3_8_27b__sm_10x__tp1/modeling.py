@@ -34,6 +34,8 @@ from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_para
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._torch.recurrent_state_spec import recurrent_state_spec_from_mamba_params
 from tensorrt_llm._torch.speculative import SpecMetadata
+from tensorrt_llm._torch.utils import AuxStreamType
+from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -499,6 +501,11 @@ class Dense27BCore(DecoderModel):
             ),
         )
         self.projection_stream = torch.cuda.Stream()
+        if isinstance(model_config.spec_config, MTPDecodingConfig):
+            self.aux_stream_dict = {
+                AuxStreamType.Attention: self.projection_stream,
+                AuxStreamType.MoeShared: self.projection_stream,
+            }
         for layer in self.layers:
             if layer.linear:
                 layer.projection_stream = self.projection_stream
@@ -609,9 +616,17 @@ class ModelingV2Qwen3827BSm10xTp1(SpecDecOneEngineForCausalLM):
             model_config.pretrained_config, "text_config", model_config.pretrained_config
         )
         model_config.pretrained_config = text
+        core = Dense27BCore(model_config)
+        if isinstance(model_config.spec_config, MTPDecodingConfig):
+            from .mtp import mtp_model_config
+
+            text.num_nextn_predict_layers = 1
+            shell_config = mtp_model_config(model_config)
+        else:
+            shell_config = model_config
         super().__init__(
-            Dense27BCore(model_config),
-            model_config=model_config,
+            core,
+            model_config=shell_config,
             hidden_size=text.hidden_size,
             vocab_size=text.vocab_size,
         )
@@ -621,10 +636,17 @@ class ModelingV2Qwen3827BSm10xTp1(SpecDecOneEngineForCausalLM):
             model_config, ("lm_head",), (text.vocab_size,), text.hidden_size
         )
         self.epilogue[0] = self.lm_head
+        if isinstance(self.spec_config, MTPDecodingConfig):
+            self.draft_model.lm_head = self.lm_head
         logger.info("Modeling V2 dense Qwen3.8-27B TP1 prototype: existing kernels, SiLU GDN gate")
 
     def __post_init__(self) -> None:
-        """All parameters are declared by this ModelCore rather than V1 layers."""
+        """Initialize stock MTP layers without recreating native target operands."""
+        if isinstance(self.spec_config, MTPDecodingConfig):
+            self.draft_model.apply_quant_config()
+            for module in self.draft_model.mtp_layers.modules():
+                if callable(getattr(module, "create_weights", None)):
+                    module.create_weights()
 
     @classmethod
     def get_preferred_kv_cache_manager_version(cls, pretrained_config: object = None) -> str:
@@ -650,6 +672,12 @@ class ModelingV2Qwen3827BSm10xTp1(SpecDecOneEngineForCausalLM):
         for layer in self.model.layers:
             layer.load(weights, consumed)
         self.lm_head.load(weights, consumed)
+        if isinstance(self.spec_config, MTPDecodingConfig):
+            from .mtp import load_native_mtp
+
+            mtp_weights = {key: value for key, value in weights.items() if key.startswith("mtp.")}
+            load_native_mtp(self.draft_model, mtp_weights)
+            consumed.update(mtp_weights)
         length = (
             self.model.model_config.max_seq_len
             or self.model.model_config.pretrained_config.max_position_embeddings

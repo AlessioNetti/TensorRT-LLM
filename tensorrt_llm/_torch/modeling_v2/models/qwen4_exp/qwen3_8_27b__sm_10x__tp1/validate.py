@@ -25,7 +25,9 @@ def main() -> None:
     parser.add_argument("--batch", type=int, default=2)
     parser.add_argument("--max-seq-len", type=int, default=1024)
     parser.add_argument("--kv-dtype", choices=("auto", "fp8"), default="auto")
-    parser.add_argument("--drafter", help="Standalone DFlash2 checkpoint")
+    drafting = parser.add_mutually_exclusive_group()
+    drafting.add_argument("--drafter", help="Standalone DFlash2 checkpoint")
+    drafting.add_argument("--mtp", action="store_true", help="Embedded native MTP head")
     parser.add_argument("--draft-len", type=int, default=7)
     parser.add_argument("--ssm-dtype", choices=("bfloat16", "float32"), default="bfloat16")
     parser.add_argument("--chat-template", action="store_true")
@@ -37,6 +39,10 @@ def main() -> None:
         speculative_config = DFlashDecodingConfig(
             speculative_model=args.drafter, max_draft_len=args.draft_len
         )
+    elif args.mtp:
+        from tensorrt_llm.llmapi import MTPDecodingConfig
+
+        speculative_config = MTPDecodingConfig(max_draft_len=args.draft_len)
     prompts = [
         "The capital of France is",
         "What is 2 + 2?",
@@ -58,7 +64,7 @@ def main() -> None:
             "mamba_ssm_cache_dtype": args.ssm_dtype,
         },
         enable_autotuner=False,
-        enable_iter_perf_stats=bool(args.drafter),
+        enable_iter_perf_stats=speculative_config is not None,
         max_stats_len=1000,
     ) as model:
         if args.chat_template:
@@ -79,6 +85,8 @@ def main() -> None:
         data = dict(
             implementation=args.implementation,
             drafter=args.drafter,
+            mtp=args.mtp,
+            max_draft_len=args.draft_len if speculative_config else None,
             seconds=elapsed,
             results=[
                 dict(
@@ -89,7 +97,7 @@ def main() -> None:
                 for prompt, result in zip(prompts, results)
             ],
         )
-        if args.drafter:
+        if speculative_config is not None:
             stats = model.get_stats(timeout=2)
             data["speculative_stats"] = [
                 item["specDecodingStats"] for item in stats if item.get("specDecodingStats")

@@ -84,13 +84,32 @@ def route_dense_27b(
         raise NoTarget("dense 27B prototype has no LoRA forward")
     spec = model_config.spec_config
     if spec is not None:
-        if not isinstance(spec, DFlashDecodingConfig):
-            raise NoTarget("dense 27B prototype supports DFlash2 or no speculative decoding")
-        if spec.spec_dec_variant != 2 or not spec.target_layer_ids:
+        if isinstance(spec, MTPDecodingConfig):
+            if spec.draft_len_schedule is not None or spec.acceptance_rate_window_size:
+                raise NoTarget(
+                    "dense 27B GDN replay requires a fixed draft length; "
+                    "draft_len_schedule, max_concurrency and acceptance-rate cutoffs are unsupported"
+                )
+            if (
+                spec.use_mtp_vanilla
+                or spec.use_dynamic_tree
+                or spec.needs_separate_draft_weights
+                or spec.draft_lm_head_dtype != "auto"
+            ):
+                raise NoTarget(
+                    "dense 27B MTP requires embedded linear MTP-Eagle with the target LM head"
+                )
+            if getattr(text, "mtp_num_hidden_layers", 1) != 1:
+                raise NoTarget("dense 27B MTP requires one native prediction head")
+        elif not isinstance(spec, DFlashDecodingConfig):
+            raise NoTarget(
+                "dense 27B prototype supports native MTP-Eagle, DFlash2 or no speculative decoding"
+            )
+        elif spec.spec_dec_variant != 2 or not spec.target_layer_ids:
             raise NoTarget(
                 "dense 27B DFlash2 requires a resolved drafter config with capture layers"
             )
-        if any(index < 0 or index >= text.num_hidden_layers for index in spec.target_layer_ids):
+        elif any(index < 0 or index >= text.num_hidden_layers for index in spec.target_layer_ids):
             raise NoTarget("dense 27B DFlash2 capture layers must belong to the target decoder")
     if not llm_args.disable_mm_encoder:
         raise NoTarget("dense 27B prototype is text-only; set disable_mm_encoder=true")

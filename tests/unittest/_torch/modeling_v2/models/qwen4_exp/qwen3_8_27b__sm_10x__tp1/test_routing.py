@@ -13,7 +13,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_27b__sm_10x__tp1.w
     projection_for,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.routing import route_dense_27b
-from tensorrt_llm.llmapi import DFlashDecodingConfig
+from tensorrt_llm.llmapi import DFlashDecodingConfig, MTPDecodingConfig
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -73,6 +73,37 @@ def test_dense_dflash2_route(algo: QuantAlgo) -> None:
         max_draft_len=7, target_layer_ids=[5, 19, 33, 47, 61], spec_dec_variant=2
     )
     assert route_dense_27b(config, args, (10, 0)).__name__ == "ModelingV2Qwen3827BSm10xTp1"
+
+
+@pytest.mark.parametrize("draft_len", [1, 3, 7])
+def test_dense_native_mtp_route(draft_len: int) -> None:
+    config, args = _deployment()
+    config.spec_config = MTPDecodingConfig(max_draft_len=draft_len)
+    assert route_dense_27b(config, args, (10, 0)).__name__ == "ModelingV2Qwen3827BSm10xTp1"
+
+
+@pytest.mark.parametrize("option", ["use_mtp_vanilla", "use_dynamic_tree"])
+def test_dense_refuses_other_mtp_modes(option: str) -> None:
+    config, args = _deployment()
+    config.spec_config = MTPDecodingConfig(max_draft_len=3)
+    setattr(config.spec_config, option, True)
+    with pytest.raises(NoTarget, match="embedded linear MTP-Eagle"):
+        route_dense_27b(config, args, (10, 0))
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"draft_len_schedule": {1: 3, 2: 0}},
+        {"max_concurrency": 2},
+        {"acceptance_rate_window_size": 10, "acceptance_rate_threshold": 0.2},
+    ],
+)
+def test_dense_refuses_runtime_mtp_width_changes(options: dict) -> None:
+    config, args = _deployment()
+    config.spec_config = MTPDecodingConfig(max_draft_len=3, **options)
+    with pytest.raises(NoTarget, match="fixed draft length"):
+        route_dense_27b(config, args, (10, 0))
 
 
 @pytest.mark.parametrize("variant,layers", [(1, [5]), (2, None), (2, [-1]), (2, [64])])

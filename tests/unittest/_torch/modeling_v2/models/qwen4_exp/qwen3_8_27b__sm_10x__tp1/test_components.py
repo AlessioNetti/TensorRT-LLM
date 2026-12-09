@@ -532,3 +532,17 @@ def test_fp8_decode_output_gemv() -> None:
         torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.0001)
         if not iteration:
             torch.testing.assert_close(actual_bf16, expected, rtol=0.01, atol=0.0001)
+
+
+@torch.inference_mode()
+def test_native_quantized_head_call_interface() -> None:
+    """The stock MTP shared head passes LMHead kwargs to the native projection."""
+    projection = Projection(("lm_head",), (8,), 4, {}).cuda()
+    projection.weight.data.fill_(0.5)
+    x = torch.ones(2, 4, dtype=torch.bfloat16, device="cuda")
+    expected = projection(x)
+    torch.testing.assert_close(
+        projection(x, mapping_lm_head_tp=None, is_spec_decoding_head=True), expected
+    )
+    with pytest.raises(ValueError, match="TP mapping"):
+        projection(x, mapping_lm_head_tp=object(), is_spec_decoding_head=True)
