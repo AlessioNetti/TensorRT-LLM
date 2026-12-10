@@ -566,7 +566,11 @@ class Dense27BCore(DecoderModel):
         for layer in self.layers:
             input_projection = layer.qkvz if layer.linear else layer.qkv
             quantized = None
-            if self.dual_input_norm and x.shape[0] <= 64 and input_projection.algo == QuantAlgo.FP8:
+            if (
+                self.dual_input_norm
+                and x.shape[0] <= 256
+                and input_projection.algo == QuantAlgo.FP8
+            ):
                 original = x
                 x, quantized = gemma_norm_dual(
                     x, residual, layer.input_norm, input_projection.input_scale, layer.eps

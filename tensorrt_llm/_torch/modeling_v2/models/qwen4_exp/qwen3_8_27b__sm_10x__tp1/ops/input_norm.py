@@ -88,7 +88,7 @@ class GemmaNormDual(OpWrapper):
         Cell(
             why="decode mixed BF16/FP8 input", spec=dict(rows=rows, residual=residual, dtype=dtype)
         )
-        for rows in (1, 16, 64)
+        for rows in (1, 16, 64, 128, 256)
         for dtype in (torch.bfloat16, torch.float32)
         for residual in (False, True)
     )
@@ -129,7 +129,7 @@ class GemmaNormDual(OpWrapper):
         scale: torch.Tensor,
         eps: float,
     ) -> None:
-        assert x.ndim == 2 and x.shape[1] == 5120 and 0 < x.shape[0] <= 64
+        assert x.ndim == 2 and x.shape[1] == 5120 and 0 < x.shape[0] <= 256
         assert x.dtype in (torch.bfloat16, torch.float32) and weight.dtype == torch.bfloat16
         assert x.is_contiguous()
         assert weight.shape == (5120,) and weight.is_contiguous()

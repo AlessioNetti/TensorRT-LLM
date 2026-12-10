@@ -38,6 +38,13 @@ Numerical smoke checks passed; these measurements do not establish full-model
 accuracy or Rubin performance. Local artifacts are under
 `tmp/qwen27b-mlp-threshold-20261210/`. The FP32-output down-projection
 specialization retains its separate 64-row limit.
+Fused input normalization with BF16 and static FP8 outputs also runs through
+256 rows on SM100/SM107 when the attention input projection uses per-tensor
+FP8. B200 CUDA-graph microbenchmarks at 128 and 256 rows reduced normalization
+and quantization latency by 23% and 14%, respectively, for BF16 input with
+residual addition. Numerical smoke checks covered both input precisions and
+residual modes; artifacts are under `tmp/qwen27b-norm-threshold-20261210/`.
+These isolated measurements do not establish full-model or Rubin speedups.
 The quantized LM head is retained.
 Full attention fuses interleaved Q/gate unpacking, Gemma QK norm and partial
 RoPE. A second fusion combines sigmoid gating and FP8 output quantization.

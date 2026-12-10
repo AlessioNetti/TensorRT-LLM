@@ -321,7 +321,7 @@ def test_full_attention_fused_boundaries() -> None:
     )
 
 
-@pytest.mark.parametrize("rows", [1, 16, 64])
+@pytest.mark.parametrize("rows", [1, 16, 64, 128, 256])
 @pytest.mark.parametrize("has_residual", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @torch.inference_mode()
