@@ -22,7 +22,7 @@ directly for the output projection.
 
 The dense MLP concatenates gate/up projections. Native NVFP4 execution fuses
 post-attention residual addition, norm and input quantization, then fuses
-SwiGLU and down-projection input quantization. For 33–64 rows on SM100/SM107, the native FC1 + SwiGLU + FP4-output fusion bypasses
+SwiGLU and down-projection input quantization. For 33–256 rows on SM100/SM107, the native FC1 + SwiGLU + FP4-output fusion bypasses
 the intermediate BF16 gate/up tensor and separate activation launch. Its
 interleaved up/gate weights and scales are prepared at load time; the original
 operands remain available for other row counts. The partial-row specialization
@@ -30,6 +30,14 @@ calls the native runner with a fixed single-CTA tactic rather than enabling
 small-row tactics in the shared dispatcher. Those additional buffers total
 about 6 GiB for this model. The native epilogue changes intermediate rounding,
 so accuracy qualification uses batch 64 to exercise the fused path.
+The 65–256-row extension was checked with a B200 microbenchmark at 65, 96,
+128, 129, 192 and 256 rows using synthetic operands at the model's native
+dimensions. With cold L2 and CUDA graphs, the full MLP was 11–23% faster than
+the unfused FC1 path, using the same generic down projection for both paths.
+Numerical smoke checks passed; these measurements do not establish full-model
+accuracy or Rubin performance. Local artifacts are under
+`tmp/qwen27b-mlp-threshold-20261210/`. The FP32-output down-projection
+specialization retains its separate 64-row limit.
 The quantized LM head is retained.
 Full attention fuses interleaved Q/gate unpacking, Gemma QK norm and partial
 RoPE. A second fusion combines sigmoid gating and FP8 output quantization.
@@ -221,7 +229,7 @@ to the GPU's per-CTA shared-memory limit. Kernel arithmetic and replay-buffer
 layouts are unchanged.
 
 This V2 target also enables fused BF16/FP8 input normalization, the FP32 NVFP4
-down-projection chain, small-row NVFP4 MLP tactics, the 33–64-row NVFP4 FC1
+down-projection chain, small-row NVFP4 MLP tactics, the 33–256-row NVFP4 FC1
 fusion, and the single-row FP8 GDN output GEMV on SM107. The shared per-tensor
 FP8 warp-MMA dispatcher's SM100/103 restriction is unchanged. SM107 execution
 and performance qualification still require a Rubin allocation; compile-only

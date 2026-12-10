@@ -176,7 +176,7 @@ class DenseBlock(nn.Module):
         if (
             isinstance(x, tuple)
             and self.gate_up.swiglu_weight is not None
-            and 32 < x[0].shape[0] <= 64
+            and 32 < x[0].shape[0] <= 256
             and self.down.algo == QuantAlgo.NVFP4
         ):
             from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
