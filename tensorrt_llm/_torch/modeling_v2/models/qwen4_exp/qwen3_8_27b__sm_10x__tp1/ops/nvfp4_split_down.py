@@ -92,7 +92,9 @@ class Nvfp4SplitDown(OpWrapper):
         weight_scale: torch.Tensor,
         alpha: torch.Tensor,
     ) -> torch.Tensor:
-        return _split_gemm(data, weight, scales, weight_scale, alpha, split=2)
+        from .nvfp4_mlp import nvfp4_down
+
+        return nvfp4_down([data, weight, scales, weight_scale, alpha])
 
     def reference(
         self,

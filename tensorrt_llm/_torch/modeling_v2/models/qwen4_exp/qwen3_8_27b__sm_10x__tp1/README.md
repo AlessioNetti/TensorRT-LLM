@@ -538,3 +538,44 @@ cross-compiled again because the user requested stopping after GSM8K.
 The installed newer native binding needed a small Python attention-metadata
 compatibility backport before either the baseline or candidate could execute.
 Both measurements include it; it is separate from the optimization changes.
+
+## NVFP4 MLP autotuning
+
+The fused NVFP4 gate/up + SwiGLU + FP4-output path uses the existing TRT-LLM
+autotuner for 33 through 256 token rows. Its bounded search compares 128x128
+and 128x256 MMA tiles, each with prefetch enabled or disabled, using a 1x1
+cluster. The previous 128x256, prefetch-disabled tactic remains the cache-miss
+fallback. Candidate validity uses the kernel's shape/layout checks, including
+the runner's supported padding for partial row tiles. There is no additional
+Blackwell-only architecture restriction.
+
+The existing FP32-output split-K down path also tunes its split factor over
+2 and 4 for at most 64 token rows. It retains split-K=2 as the fallback and
+preserves FP32 output and per-replay output initialization. Other down-projection
+paths retain their existing selection.
+
+Both searches use cold-weight CUDA-graph timing and explicit row buckets.
+Large-prefill warmup seeds those buckets without executing the fused decode
+paths at unsupported row counts. Activation-scale buffer sizes follow the
+R128c4 layout as generated profiles change row count. Candidate sets are part
+of tuning identities; compatible results use the existing persistent cache
+under `TRTLLM_CACHE_DIR`. Disabling startup autotuning leaves unmeasured shapes
+on their existing fallback. Kernel dimensions remain runtime values, so
+variable prefill lengths do not introduce an exact-row kernel cache.
+
+On B200, the current revision passes 126 focused checks in 21.09 seconds.
+A short screen with real layer-0 checkpoint weights selected the 128x128,
+prefetch-disabled gate/up tactic at 64/128/256 rows and retained split-K=2 for
+down at 1/16/64 rows. All gate/up candidates produced identical dequantized
+outputs in that screen; split-K=4 changed down output by about 6e-8 relative
+RMS while retaining FP32. These isolated measurements do not establish an
+end-to-end latency improvement. Local commands, logs and real-weight timings
+are under `tmp/qwen27b-nvfp4-tuning-20261214/`.
+
+All four new gate/up candidates and both down split counts at both existing
+row tiles compile for SM107 (eight offline configurations). No SM107 kernel
+was executed on B200. A four-prompt full-model smoke test with normal MPI
+workers and startup autotuning enabled produces sensible results. Its saved
+worker cache contains all three gate/up and seven down tuning buckets.
+Full GSM8K and an end-to-end latency comparison have not been rerun for this
+NVFP4 tuning change.

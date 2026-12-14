@@ -329,6 +329,22 @@ class Projection(nn.Module):
                 if isinstance(x, tuple)
                 else torch.ops.trtllm.fp4_quantize(x, self.quant_scale, 16, False)
             )
+            if self.fp32_decode_output and data.shape[0] > 64:
+                from tensorrt_llm._torch.autotuner import AutoTuner
+
+                if AutoTuner.get().is_tuning_mode:
+                    from .ops.nvfp4_mlp import nvfp4_down
+
+                    nvfp4_down(
+                        [
+                            data.view(torch.uint8),
+                            self.weight,
+                            scales.view(torch.uint8),
+                            self.weight_scale,
+                            self.alpha,
+                        ],
+                        tune_only=True,
+                    )
             if self.fp32_decode_output and data.shape[0] <= 64:
                 from .ops.nvfp4_split_down import nvfp4_split_down
 

@@ -181,15 +181,12 @@ class DenseBlock(nn.Module):
         if (
             isinstance(x, tuple)
             and self.gate_up.swiglu_weight is not None
-            and 32 < x[0].shape[0] <= 256
             and self.down.algo == QuantAlgo.NVFP4
+            and (32 < x[0].shape[0] <= 256 or AutoTuner.get().is_tuning_mode)
         ):
-            from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
-                CuteDSLNVFP4SwigluFP4OutBlackwellRunner,
-            )
+            from .ops.nvfp4_mlp import nvfp4_gate_up
 
-            runner = CuteDSLNVFP4SwigluFP4OutBlackwellRunner()
-            packed = runner(
+            packed = nvfp4_gate_up(
                 [
                     x[0].view(torch.uint8),
                     self.gate_up.swiglu_weight,
@@ -198,9 +195,10 @@ class DenseBlock(nn.Module):
                     self.gate_up.alpha,
                     self.down.quant_scale,
                 ],
-                tactic=((128, 256), (1, 1), False),
+                tune_only=not 32 < x[0].shape[0] <= 256,
             )
-            return self.down(packed)
+            if packed is not None:
+                return self.down(packed)
         gate_up = self.gate_up(x)
         if self.down.algo == QuantAlgo.NVFP4:
             packed = torch.ops.trtllm.swiglu_nvfp4_quantize(gate_up, self.down.quant_scale)

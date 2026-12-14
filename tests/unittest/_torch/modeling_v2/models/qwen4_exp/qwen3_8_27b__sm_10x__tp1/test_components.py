@@ -399,10 +399,14 @@ def test_nvfp4_decode_small_n(rows: int, down: bool) -> None:
 
 
 @pytest.mark.parametrize("rows", [1, 16, 64])
+@pytest.mark.parametrize("split", [2, 4])
 @torch.inference_mode()
-def test_nvfp4_decode_split_down(rows: int) -> None:
+def test_nvfp4_decode_split_down(rows: int, split: int) -> None:
     """Split-K sums and scales in FP32, including CUDA graph replay initialization."""
     from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_27b__sm_10x__tp1.ops.nvfp4_mlp import (
+        Nvfp4SplitDownRunner,
+    )
     from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_27b__sm_10x__tp1.ops.nvfp4_split_down import (
         nvfp4_split_down,
     )
@@ -422,11 +426,13 @@ def test_nvfp4_decode_split_down(rows: int) -> None:
     nvfp4_split_down.is_valid(*args)
     with true_fp32_matmul():
         expected = nvfp4_split_down.reference(*args)
-    nvfp4_split_down(*args)
+    runner = Nvfp4SplitDownRunner()
+    runner(list(args), tactic=split)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        actual = nvfp4_split_down(*args)
+        actual = runner(list(args), tactic=split)
+    assert actual.dtype == torch.float32
     for _ in range(2):
         graph.replay()
         torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-4)
