@@ -456,3 +456,85 @@ remains the benchmark baseline; these changes provide checkpoint compatibility.
 Artifacts and the rejected patch are in `tmp/qwen27b-more2-one-iteration/`.
 The reference checkpoint's C1 result is consistent with the earlier 2896.2 ms
 control. C16/C64 were not requalified specifically for the compatibility changes.
+
+## Block-scaled FP8 handoffs and decode GEMMs
+
+Block-scaled FP8 projections can consume prequantized `(data, scales)` tuples.
+Two local Triton fusions emit the native floating-point 1x128 activation scales:
+Gemma residual-add/normalization with optional BF16 output, and SwiGLU followed
+by FP8 quantization. Both preserve the BF16 intermediate rounding boundary.
+The input-normalization fusion retains BF16 operands for the separate GDN A/B
+projection; the MLP norm can omit its unused BF16 output. These fusions do not
+requantize checkpoint weights or change the target's GDN state update.
+
+Attention output and MLP down projections also prepare optional MXFP8 decode
+operands using the stock resmoothing and scale-packing helpers. The original
+FP8 codes and floating-point block scales remain available. This alternative
+uses the shared low-M GEMM with 1x32 activation groups, so its quantization and
+rounding differ from the native 1x128 path. For the MLP down projection, tuning
+includes either the fused SwiGLU/quantization handoff or BF16 SwiGLU followed
+by the low-M kernel's internal activation quantization.
+
+The fusions specialize their scale row stride only for decode-only batches
+(`num_contexts == 0`). Prefill and mixed batches use a runtime stride, including
+small mixed batches. This bounds JIT variants as prompt lengths vary.
+
+The autotuner compares the complete alternatives, profiles decode buckets
+through the shared kernel's maximum supported row count, and uses the native
+path on a cache miss or when it wins. Generated profiles use their own active
+row count for tactic eligibility. Decode operands are enabled on the SM100
+family when CuTe DSL is available; SM107 additionally needs the Rubin-capable
+CuTe DSL. There is no Blackwell-only performance gate. The extra operand copies
+cost approximately 7.2 GiB for this model and are not serialized into the
+checkpoint. The reference NVFP4 path does not prepare them.
+
+B200 measurements and full matched FP8 GSM8K qualification are recorded under
+`tmp/qwen27b-fp8-loop-20261214/`; see its `summary.json` for exact commands,
+source identities, latency comparisons and accuracy scores. The short benchmark
+uses ISL 100/OSL 600, C1/C16/C64, `max(4, C)` measured requests, C warmup requests,
+normal MPI workers and persistent `TRTLLM_CACHE_DIR`. These are short-run
+measurements, not a production throughput qualification. Rubin runtime and
+speculative-decoding accuracy/performance require separate qualification.
+
+### B200 FP8 qualification, 2026-12-14
+
+The matched short benchmark uses the block-scaled
+`/home/anetti/scratch/models/Qwen3.8-27B-FP8` checkpoint with ordinary decoding.
+Request p50s exclude startup and use warmed caches:
+
+| Concurrency | Original V2 | Fusion-only iteration | Retained candidate | Reduction vs original |
+|---|---:|---:|---:|---:|
+| 1 | 5402.99 ms | 5181.84 ms | 3887.84 ms | 28.04% |
+| 16 | 5859.66 ms | 5687.18 ms | 4492.97 ms | 23.32% |
+| 64 | 7617.47 ms | 7356.04 ms | 6306.19 ms (prior row-specialization revision) | 17.21% |
+
+Full matched GSM8K scored 1180/1319 (89.4617%) versus the original V2's
+1185/1319 (89.8408%). The absolute difference is 0.3791 percentage points,
+within the agreed 0.5-point gate. Both runs use greedy generation, thinking
+disabled, the same five-shot chat protocol and a 256-token output limit.
+
+This is a warm fixed-length latency improvement. C64 was measured before the
+requested restriction of row specialization to decode-only batches; its rerun
+was skipped at the user's request. The first C16 verification after that change
+measured 4493.635 ms; a controlled repeat measured 4492.966 ms, versus 4493.379 ms
+before the change. Both measurements are retained in the artifacts.
+
+The initial all-row-specialized candidate's GSM8K evaluation took 608.87 seconds
+versus 142.87 seconds for the control. During that candidate run, the cache
+acquired 1,720 fusion specializations as prefill row counts varied. The current
+revision uses a runtime row stride for prefill and mixed batches. The revised full evaluation retained 1180/1319 correct answers and took
+174.92 seconds. It added 168 norm variants; inspecting their compiled IR
+confirmed that all use static row strides for decode. Prefill/mixed runtime-stride
+variants were already cached and no new ones appeared during the evaluation.
+The uncontrolled prefill-shape specialization growth is resolved; this run still
+includes bounded decode compilation, and warm variable-prompt throughput has
+not been measured. Rubin hardware execution and performance remain unqualified.
+
+The current revision passes 119 focused checks in 19.59 seconds on one B200.
+Before the row-stride change, both Triton fusions and the shared decode GEMM
+compiled for SM107 at the tested shapes. The runtime-stride revision was not
+cross-compiled again because the user requested stopping after GSM8K.
+
+The installed newer native binding needed a small Python attention-metadata
+compatibility backport before either the baseline or candidate could execute.
+Both measurements include it; it is separate from the optimization changes.

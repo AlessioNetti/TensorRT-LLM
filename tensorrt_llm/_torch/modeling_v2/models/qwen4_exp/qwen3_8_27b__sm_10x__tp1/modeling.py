@@ -47,6 +47,7 @@ from ..ops.ssm.causal_conv1d_update import causal_conv1d_update
 from ..ops.ssm.flashinfer_chunk_gated_delta_rule import flashinfer_chunk_gated_delta_rule
 from ..ops.ssm.gdn_decode_rows_gated_norm import gdn_decode_rows
 from ..ops.ssm.gdn_prefill_conv_post import gdn_prefill_conv_post
+from .ops.fp8_fusions import norm_block_fp8
 from .ops.input_norm import gemma_norm_dual
 from .speculative import Dense27BSpeculativeGDN
 from .weights import PREFIX, Projection, load_kv_scale, load_tensor, projection_for
@@ -144,6 +145,8 @@ class DenseBlock(nn.Module):
             self.kv_scale = _parameter(dtype=torch.float32)
             self.register_buffer("kv_orig_quant", None, persistent=False)
             self.register_buffer("kv_quant_orig", None, persistent=False)
+        self.down.use_fp8_block_decode = self.down.algo == QuantAlgo.FP8_BLOCK_SCALES
+        self.output.use_fp8_block_decode = self.output.algo == QuantAlgo.FP8_BLOCK_SCALES
 
     def load(self, source: Mapping[str, torch.Tensor], consumed: set[str]) -> None:
         for module in self.children():
@@ -172,7 +175,9 @@ class DenseBlock(nn.Module):
             self.kv_quant_orig = self.kv_scale.reshape(1)
             self.kv_orig_quant = self.kv_quant_orig.reciprocal()
 
-    def mlp(self, x: torch.Tensor | tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    def mlp(
+        self, x: torch.Tensor | tuple[torch.Tensor, torch.Tensor], *, decode_only: bool = False
+    ) -> torch.Tensor:
         if (
             isinstance(x, tuple)
             and self.gate_up.swiglu_weight is not None
@@ -200,6 +205,8 @@ class DenseBlock(nn.Module):
         if self.down.algo == QuantAlgo.NVFP4:
             packed = torch.ops.trtllm.swiglu_nvfp4_quantize(gate_up, self.down.quant_scale)
             return self.down(packed)
+        if self.down.algo == QuantAlgo.FP8_BLOCK_SCALES:
+            return self.down.forward_swiglu(gate_up, specialize_rows=decode_only)
         return self.down(torch.ops.trtllm.flashinfer_silu_and_mul(gate_up))
 
     def decode_recurrent(self, projected, pool, slots, output, gates=None):
@@ -242,7 +249,7 @@ class DenseBlock(nn.Module):
         md: object,
         step: tuple,
         cache: object,
-        quantized: torch.Tensor | None = None,
+        quantized: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None,
         spec_metadata: SpecMetadata | None = None,
     ) -> torch.Tensor:
         nctx, npre, live, slots, initial, qsl, qsl_long = step
@@ -390,7 +397,7 @@ class DenseBlock(nn.Module):
         positions: torch.Tensor,
         md: object,
         cos_sin: torch.Tensor,
-        quantized: torch.Tensor | None = None,
+        quantized: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         if md.num_tokens != x.shape[0]:
             return self.attention_padded(x, positions, md, quantized)
@@ -428,7 +435,7 @@ class DenseBlock(nn.Module):
         x: torch.Tensor,
         positions: torch.Tensor,
         md: object,
-        quantized: torch.Tensor | None = None,
+        quantized: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         combined = self.qkv(quantized if quantized is not None else x)
         q_gate, kv = combined[:, : 2 * self.q_width], combined[:, 2 * self.q_width :]
@@ -563,10 +570,18 @@ class Dense27BCore(DecoderModel):
             else inputs_embeds
         )
         residual = None
+        decode_only = md.num_contexts == 0
         for layer in self.layers:
             input_projection = layer.qkvz if layer.linear else layer.qkv
             quantized = None
-            if (
+            if input_projection.algo == QuantAlgo.FP8_BLOCK_SCALES:
+                original = x
+                x, quantized = norm_block_fp8(
+                    x, residual, layer.input_norm, layer.eps, specialize_rows=decode_only
+                )
+                if residual is None:
+                    residual = original
+            elif (
                 self.dual_input_norm
                 and x.shape[0] <= 256
                 and input_projection.algo == QuantAlgo.FP8
@@ -594,6 +609,16 @@ class Dense27BCore(DecoderModel):
                     x, residual, layer.post_multiplier, layer.gate_up.quant_scale, layer.eps, False
                 )
                 x = layer.mlp((data, scales))
+            elif layer.gate_up.algo == QuantAlgo.FP8_BLOCK_SCALES:
+                _, packed = norm_block_fp8(
+                    x,
+                    residual,
+                    layer.post_norm,
+                    layer.eps,
+                    store_bf16=False,
+                    specialize_rows=decode_only,
+                )
+                x = layer.mlp(packed, decode_only=decode_only)
             else:
                 torch.ops.trtllm.flashinfer_gemma_fused_add_rmsnorm(
                     x, residual, layer.post_norm, layer.eps

@@ -81,6 +81,9 @@ class Projection(nn.Module):
         self.small_n_decode = False
         self.fp32_decode_output = False
         self.fp8_output_gemv = False
+        self.use_fp8_block_decode = False
+        self.register_buffer("fp8_decode_weight", None, persistent=False)
+        self.register_buffer("fp8_decode_scale", None, persistent=False)
         algos = tuple(
             getattr(quant_configs.get(name), "quant_algo", default_algo) for name in names
         )
@@ -252,6 +255,55 @@ class Projection(nn.Module):
             self.weight_scale.data.copy_(
                 torch.cat([read(name + ".weight_scale_inv").float() for name in self.names])
             )
+        if self.use_fp8_block_decode and self.algo == QuantAlgo.FP8_BLOCK_SCALES:
+            self._prepare_fp8_block_decode()
+
+    def _prepare_fp8_block_decode(self) -> None:
+        """Prepare the MXFP8 alternative while retaining the checkpoint's native operands."""
+        from tensorrt_llm._torch.cute_dsl_utils import (
+            IS_CUTLASS_DSL_AVAILABLE,
+            IS_CUTLASS_DSL_RUBIN_AVAILABLE,
+        )
+        from tensorrt_llm._utils import get_sm_version, is_sm_100f
+        from tensorrt_llm.quantization.utils.fp8_utils import (
+            resmooth_to_fp8_e8m0,
+            transform_sf_into_required_layout,
+        )
+
+        sm = get_sm_version()
+        if not IS_CUTLASS_DSL_AVAILABLE or not is_sm_100f(sm):
+            return
+        if sm == 107 and not IS_CUTLASS_DSL_RUBIN_AVAILABLE:
+            return
+        from tensorrt_llm._torch.kernels.blackwell import fp8_block_scale_low_m_gemm as lowm
+
+        if self.out_features % lowm.N_ALIGN or self.columns % lowm.CTA_K:
+            return
+        weight, scale = resmooth_to_fp8_e8m0(self.weight.clone(), self.weight_scale.clone())
+        self.fp8_decode_weight = weight
+        self.fp8_decode_scale = transform_sf_into_required_layout(
+            scale, mn=self.out_features, k=self.columns, recipe=(1, 128, 128)
+        )
+
+    def forward_swiglu(
+        self, gate_up: torch.Tensor, *, specialize_rows: bool = False
+    ) -> torch.Tensor:
+        """Select the down-projection handoff with activation cost included in tuning."""
+        from .ops.fp8_fusions import swiglu_block_fp8
+
+        if self.fp8_decode_weight is not None:
+            from .ops.fp8_decode import block_fp8_decode
+
+            return block_fp8_decode(
+                gate_up,
+                self.weight,
+                self.weight_scale,
+                self.fp8_decode_weight,
+                self.fp8_decode_scale,
+                swiglu=True,
+                specialize_rows=specialize_rows,
+            )
+        return self(swiglu_block_fp8(gate_up, specialize_rows=specialize_rows))
 
     def forward(
         self,
@@ -262,7 +314,7 @@ class Projection(nn.Module):
     ) -> torch.Tensor:
         """Run native GEMMs, including stock speculative LM-head calls at TP1.
 
-        A tuple contains prequantized NVFP4 data/scales. Speculative heads use
+        A tuple contains prequantized NVFP4 or block-FP8 data/scales. Speculative heads use
         the same local full-vocabulary projection as target logits at TP1.
         """
         if mapping_lm_head_tp is not None:
@@ -303,8 +355,23 @@ class Projection(nn.Module):
                 self.alpha,
                 torch.bfloat16,
             )
+        if self.algo == QuantAlgo.FP8_BLOCK_SCALES:
+            if not isinstance(x, tuple) and self.fp8_decode_weight is not None:
+                from .ops.fp8_decode import block_fp8_decode
+
+                return block_fp8_decode(
+                    x,
+                    self.weight,
+                    self.weight_scale,
+                    self.fp8_decode_weight,
+                    self.fp8_decode_scale,
+                )
+            data, scales = x if isinstance(x, tuple) else torch.ops.trtllm.fp8_quantize_1x128(x)
+            return torch.ops.trtllm.fp8_block_scaling_gemm(
+                data, self.weight, scales, self.weight_scale
+            )
         if isinstance(x, tuple):
-            raise TypeError("Only an NVFP4 projection accepts packed input")
+            raise TypeError("Packed input requires NVFP4 or block-scaled FP8")
         if self.algo == QuantAlgo.FP8:
             if self.fp8_output_gemv and x.shape[0] == 1:
                 if x.dtype != torch.float8_e4m3fn:
@@ -324,11 +391,6 @@ class Projection(nn.Module):
                 x, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(x, self.input_scale)
             return torch.ops.trtllm.cublas_scaled_mm(
                 x, self.weight.t(), self.input_scale, self.weight_scale, None, torch.bfloat16
-            )
-        if self.algo == QuantAlgo.FP8_BLOCK_SCALES:
-            data, scales = torch.ops.trtllm.fp8_quantize_1x128(x)
-            return torch.ops.trtllm.fp8_block_scaling_gemm(
-                data, self.weight, scales, self.weight_scale
             )
         if self.fp8_dispatcher is not None and x.shape[0] <= 32:
             result = self.fp8_dispatcher.apply(self, x, self.weight, None)
