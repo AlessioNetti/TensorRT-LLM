@@ -314,6 +314,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
     # when actual per-batch sequence lengths vary. Only set by
     # EncoderCUDAGraphRunner; None elsewhere.
     max_context_q_len_override: Optional[int] = None
+    zero_fill_attention_output: bool = False
 
     # Flags to enable spec-dec mode (multi-query mode) in TRTLLM XQA Kernels
     # spec decoding mode can be enabled for non-TRTLLM-gen kernels (pre-Blackwell XQA kernels)
@@ -510,6 +511,17 @@ class TrtllmAttentionMetadata(AttentionMetadata):
     def _draft_sizing_cap(self) -> int:
         """Draft tokens per sequence the persistent row buffers hold."""
         return self._draft_alloc_cap
+
+    @property
+    def helix_spec_tokens_valid(self) -> bool:
+        """Whether this step has per-token Helix speculative write slots."""
+        return self._helix_spec_tokens_valid
+
+    @property
+    def uses_trtllm_gen_only_page_size(self) -> bool:
+        """Whether the KV page size requires an external TRTLLM-Gen kernel."""
+        return self.tokens_per_block in getattr(
+            self.kv_cache_manager, "trtllm_gen_extra_tokens_per_block", ())
 
     @property
     def effective_workspace(self) -> Optional[torch.Tensor]:
@@ -3963,6 +3975,12 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
         self._context_plan_counter_rows = 0
         if not skip_create_weights_in_init:
             self.update_quant_config(self.quant_config)
+
+    @property
+    def uses_dsa_sparse_mla(self) -> bool:
+        """Whether this layer uses DSA-style sparse MLA."""
+        return getattr(self.sparse_params, "algorithm",
+                       None) in ("deepseek_v4", "dsa")
 
     @property
     def uses_fp4_mla_attention(self) -> bool:
