@@ -439,7 +439,7 @@ def test_nvfp4_decode_split_down(rows: int, split: int) -> None:
 
 
 @pytest.mark.parametrize("rows", [33, 64])
-@pytest.mark.parametrize("load_capability", [(10, 0), (10, 7)])
+@pytest.mark.parametrize("load_capability", [(10, 0), (10, 3), (10, 7)])
 @torch.inference_mode()
 def test_nvfp4_fused_decode_mlp(rows: int, load_capability, monkeypatch) -> None:
     """The native FC1 fusion handles paired scales, partial rows and graph replay."""
@@ -507,7 +507,7 @@ def test_nvfp4_fused_decode_mlp(rows: int, load_capability, monkeypatch) -> None
         assert fused_error <= unfused_error * 1.02
 
 
-@pytest.mark.parametrize("load_capability", [(10, 0), (10, 7)])
+@pytest.mark.parametrize("load_capability", [(10, 0), (10, 3), (10, 7)])
 @torch.inference_mode()
 def test_fp8_decode_output_gemv(load_capability, monkeypatch) -> None:
     """The CUDA-core GEMV preserves FP8 projection scales across graph replays."""

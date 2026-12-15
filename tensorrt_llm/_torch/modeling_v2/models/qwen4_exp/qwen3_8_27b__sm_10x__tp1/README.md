@@ -5,9 +5,11 @@
 
 This opt-in ModelCore owns the text decoder's weights and forward, and reuses
 native operators and a Triton input-normalization fusion. It targets the published 64-layer, 5120-hidden dense model
-on SM100, SM103 and SM107 with TP1/PP1/CP1. The current experimental
-decode fusions and NVFP4 tile changes are enabled on SM100 and SM107; SM103
-retains the existing-operator path for these specializations.
+on SM100, SM103 and SM107 with TP1/PP1/CP1. Decode fusions and NVFP4
+tile specializations admit all three architectures, including the fused input
+normalization, FP32 split-K down projection, fused NVFP4 gate/up and narrow
+NVFP4 GEMMs. SM103 admission and prepared-weight loading are covered by
+simulated-capability checks on B200; B300 hardware qualification remains pending.
 
 The forward combines qkv/z and a/b projections at load time. At up to 32 rows,
 per-tensor FP8 projections are autotuned against existing small-batch kernels.
@@ -22,12 +24,13 @@ directly for the output projection.
 
 The dense MLP concatenates gate/up projections. Native NVFP4 execution fuses
 post-attention residual addition, norm and input quantization, then fuses
-SwiGLU and down-projection input quantization. For 33–256 rows on SM100/SM107, the native FC1 + SwiGLU + FP4-output fusion bypasses
-the intermediate BF16 gate/up tensor and separate activation launch. Its
+SwiGLU and down-projection input quantization. For 33–256 rows on
+SM100/SM103/SM107, the native FC1 + SwiGLU + FP4-output fusion bypasses the
+intermediate BF16 gate/up tensor and separate activation launch. Its
 interleaved up/gate weights and scales are prepared at load time; the original
 operands remain available for other row counts. The partial-row specialization
-calls the native runner with a fixed single-CTA tactic rather than enabling
-small-row tactics in the shared dispatcher. Those additional buffers total
+calls the native runner with a bounded single-CTA tactic search, described
+under NVFP4 MLP autotuning below. Those additional buffers total
 about 6 GiB for this model. The native epilogue changes intermediate rounding,
 so accuracy qualification uses batch 64 to exercise the fused path.
 The 65–256-row extension was checked with a B200 microbenchmark at 65, 96,
@@ -39,7 +42,7 @@ accuracy or Rubin performance. Local artifacts are under
 `tmp/qwen27b-mlp-threshold-20261210/`. The FP32-output down-projection
 specialization retains its separate 64-row limit.
 Fused input normalization with BF16 and static FP8 outputs also runs through
-256 rows on SM100/SM107 when the attention input projection uses per-tensor
+256 rows on SM100/SM103/SM107 when the attention input projection uses per-tensor
 FP8. B200 CUDA-graph microbenchmarks at 128 and 256 rows reduced normalization
 and quantization latency by 23% and 14%, respectively, for BF16 input with
 residual addition. Numerical smoke checks covered both input precisions and
@@ -49,8 +52,8 @@ The quantized LM head is retained.
 Full attention fuses interleaved Q/gate unpacking, Gemma QK norm and partial
 RoPE. A second fusion combines sigmoid gating and FP8 output quantization.
 Single-row FP8 output projections of shape 5120 x 6144 use the existing
-CUDA-core GEMV on SM100. Padded forwards retain the original path. Both use the existing runtime
-attention backend. Backend selection, including
+CUDA-core GEMV on SM100/SM103/SM107. Padded forwards retain the original path.
+Both use the existing runtime attention backend. Backend selection, including
 FlashInfer TRTLLM-gen, follows the normal runtime capabilities.
 
 Only BF16-activation text inference is admitted, with ordinary decoding, native
