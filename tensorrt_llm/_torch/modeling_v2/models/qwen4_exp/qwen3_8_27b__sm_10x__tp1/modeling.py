@@ -62,12 +62,12 @@ def _parameter(*shape: int, dtype: torch.dtype = torch.bfloat16) -> nn.Parameter
 
 
 class DenseBlock(nn.Module):
-    """Weights of one dense hybrid layer; no distributed or MoE branches."""
+    """Rank-local weights and kernels for one dense hybrid layer."""
 
-    def __init__(self, config: ModelConfig, index: int) -> None:
+    def __init__(self, config: ModelConfig, index: int, *, tp_size: int = 1) -> None:
         super().__init__()
         text = config.pretrained_config
-        h, inter = text.hidden_size, text.intermediate_size
+        h, inter = text.hidden_size, text.intermediate_size // tp_size
         self.index, self.eps = index, text.rms_norm_eps
         self.linear = text.layer_types[index] == "linear_attention"
         self.prefix = f"{PREFIX}layers.{index}."
@@ -93,7 +93,8 @@ class DenseBlock(nn.Module):
         self.gate_up = projection(("mlp.gate_proj", "mlp.up_proj"), (inter, inter), h)
         self.down = projection(("mlp.down_proj",), (h,), inter)
         if self.linear:
-            self.hk, self.hv = text.linear_num_key_heads, text.linear_num_value_heads
+            self.hk = text.linear_num_key_heads // tp_size
+            self.hv = text.linear_num_value_heads // tp_size
             self.dk, self.dv = text.linear_key_head_dim, text.linear_value_head_dim
             self.conv_width = 2 * self.hk * self.dk + self.hv * self.dv
             self.qkvz = projection(
@@ -113,14 +114,14 @@ class DenseBlock(nn.Module):
             self.dt_bias = _parameter(self.hv, dtype=torch.float32)
             self.gated_norm = _parameter(self.dv)
             self.speculative_core = (
-                Dense27BSpeculativeGDN(config, self)
+                Dense27BSpeculativeGDN(config, self, tp_size=tp_size)
                 if getattr(config, "spec_config", None) is not None
                 else None
             )
         else:
             self.hq, self.hkv, self.dim = (
-                text.num_attention_heads,
-                text.num_key_value_heads,
+                text.num_attention_heads // tp_size,
+                text.num_key_value_heads // tp_size,
                 text.head_dim,
             )
             self.q_width = self.hq * self.dim
@@ -477,7 +478,7 @@ class DenseBlock(nn.Module):
 
 
 class Dense27BCore(DecoderModel):
-    """The dense TP1 body and its state bindings."""
+    """The dense decoder and its state bindings."""
 
     mamba_metadata_cls = GDNMambaMetadata
 
@@ -492,8 +493,9 @@ class Dense27BCore(DecoderModel):
         )
         self.final_norm = _parameter(text.hidden_size)
         self.layers = nn.ModuleList(
-            DenseBlock(model_config, i) for i in range(text.num_hidden_layers)
+            self._make_block(model_config, i) for i in range(text.num_hidden_layers)
         )
+        self.reduce_output = self._make_reduction(model_config)
         self.register_buffer("cos_sin", None, persistent=False)
         self.fp8_dispatcher = LowMGemmDispatcher()
         self.fp8_dispatcher.prepare(self, force=True)
@@ -521,13 +523,23 @@ class Dense27BCore(DecoderModel):
                     module.fp8_dispatcher = self.fp8_dispatcher
         self.dual_input_norm = torch.cuda.get_device_capability() in ((10, 0), (10, 3), (10, 7))
         if self.dual_input_norm:
+            from .ops.nvfp4_split_down import split_down_tactics
+
             for layer, following in zip(self.layers, self.layers[1:]):
                 projection = following.qkvz if following.linear else following.qkv
                 layer.down.fp32_decode_output = (
-                    layer.down.algo == QuantAlgo.NVFP4 and projection.algo == QuantAlgo.FP8
+                    layer.down.algo == QuantAlgo.NVFP4
+                    and projection.algo == QuantAlgo.FP8
+                    and bool(split_down_tactics(layer.down.out_features, layer.down.columns))
                 )
         self._manager = None
         self._caches: dict[int, object] = {}
+
+    def _make_block(self, config: ModelConfig, index: int) -> DenseBlock:
+        return DenseBlock(config, index)
+
+    def _make_reduction(self, config: ModelConfig) -> nn.Module | None:
+        return None
 
     @property
     def embed(self) -> nn.Parameter:
@@ -569,6 +581,7 @@ class Dense27BCore(DecoderModel):
         )
         residual = None
         decode_only = md.num_contexts == 0
+        reduce_output = self.reduce_output
         for layer in self.layers:
             input_projection = layer.qkvz if layer.linear else layer.qkv
             quantized = None
@@ -602,6 +615,8 @@ class Dense27BCore(DecoderModel):
                 if layer.linear
                 else layer.attention(x, positions, md, self.cos_sin, quantized)
             )
+            if reduce_output is not None:
+                x = reduce_output(x)
             if layer.gate_up.algo == QuantAlgo.NVFP4:
                 data, scales, residual = torch.ops.trtllm.fused_add_rmsnorm_fp4_quantize(
                     x, residual, layer.post_multiplier, layer.gate_up.quant_scale, layer.eps, False
@@ -622,6 +637,8 @@ class Dense27BCore(DecoderModel):
                     x, residual, layer.post_norm, layer.eps
                 )
                 x = layer.mlp(x)
+            if reduce_output is not None:
+                x = reduce_output(x)
             if spec_metadata is not None and spec_metadata.is_layer_capture(layer.index):
                 spec_metadata.maybe_capture_hidden_states(layer.index, x, residual)
         torch.ops.trtllm.flashinfer_gemma_fused_add_rmsnorm(
@@ -637,13 +654,14 @@ class ModelingV2Qwen3827BSm10xTp1(SpecDecOneEngineForCausalLM):
     mamba_metadata_cls = GDNMambaMetadata
     resets_recurrent_state_in_context = True
     runtime_hooks = RuntimeHooks(loop_on_execution_stream=True)
+    core_cls = Dense27BCore
 
     def __init__(self, model_config: ModelConfig) -> None:
         text = getattr(
             model_config.pretrained_config, "text_config", model_config.pretrained_config
         )
         model_config.pretrained_config = text
-        core = Dense27BCore(model_config)
+        core = self.core_cls(model_config)
         if isinstance(model_config.spec_config, MTPDecodingConfig):
             from .mtp import mtp_model_config
 
@@ -659,13 +677,15 @@ class ModelingV2Qwen3827BSm10xTp1(SpecDecOneEngineForCausalLM):
         )
         # The shell supplies the engine/logits interface; this target owns its
         # checkpoint operands, including the quantized LM head.
-        self.lm_head = projection_for(
-            model_config, ("lm_head",), (text.vocab_size,), text.hidden_size
-        )
+        self.lm_head = self._make_lm_head(model_config)
         self.epilogue[0] = self.lm_head
         if isinstance(self.spec_config, MTPDecodingConfig):
             self.draft_model.lm_head = self.lm_head
-        logger.info("Modeling V2 dense Qwen3.8-27B TP1 prototype: existing kernels, SiLU GDN gate")
+        logger.info(f"Modeling V2 dense Qwen3.8-27B TP{model_config.mapping.tp_size}")
+
+    def _make_lm_head(self, config: ModelConfig) -> nn.Module:
+        text = config.pretrained_config
+        return projection_for(config, ("lm_head",), (text.vocab_size,), text.hidden_size)
 
     def __post_init__(self) -> None:
         """Initialize stock MTP layers without recreating native target operands."""

@@ -40,7 +40,9 @@ def _deployment() -> tuple[SimpleNamespace, SimpleNamespace]:
     )
     config = SimpleNamespace(
         pretrained_config=SimpleNamespace(text_config=text),
-        mapping=SimpleNamespace(world_size=1, pp_size=1, cp_size=1, enable_attention_dp=False),
+        mapping=SimpleNamespace(
+            world_size=1, tp_size=1, attn_tp_size=1, pp_size=1, cp_size=1, enable_attention_dp=False
+        ),
         spec_config=None,
         lora_config=None,
         quant_config_dict={},

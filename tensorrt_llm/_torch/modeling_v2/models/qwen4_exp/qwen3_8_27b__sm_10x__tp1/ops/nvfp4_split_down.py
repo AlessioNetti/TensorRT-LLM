@@ -13,8 +13,17 @@ from tensorrt_llm._torch.kernels.blackwell.dense_blockscaled_gemm_persistent imp
 )
 from tensorrt_llm._torch.kernels.blackwell.utils import make_ptr
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.utils import fp4_scale_infer_shape
 
 _compiled = {}
+_K_TILE = 256
+
+
+def split_down_tactics(out_features: int, in_features: int) -> list[int]:
+    """Return split counts that give each slice at least one full K tile."""
+    if out_features <= 0 or out_features % 128 or in_features % _K_TILE:
+        return []
+    return [split for split in (2, 4) if split * _K_TILE <= in_features]
 
 
 def _split_gemm(
@@ -118,13 +127,15 @@ class Nvfp4SplitDown(OpWrapper):
         weight_scale: torch.Tensor,
         alpha: torch.Tensor,
     ) -> None:
-        assert data.ndim == 2 and 0 < data.shape[0] <= 64 and data.shape[1] == 8704
-        assert weight.shape == (5120, 8704)
+        assert data.ndim == 2 and 0 < data.shape[0] <= 64
+        assert weight.ndim == 2 and weight.shape[1] == data.shape[1]
+        assert split_down_tactics(weight.shape[0], 2 * weight.shape[1])
         assert all(
             value.dtype == torch.uint8 and value.is_contiguous()
             for value in (data, weight, scales, weight_scale)
         )
-        assert scales.numel() == 128 * 1088 and weight_scale.numel() == 5120 * 1088
+        assert scales.numel() == fp4_scale_infer_shape([list(data.shape)])
+        assert weight_scale.numel() == fp4_scale_infer_shape([list(weight.shape)])
         assert alpha.dtype == torch.float32 and alpha.numel() == 1
 
 

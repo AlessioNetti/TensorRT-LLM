@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Routing for Qwen4Exp and the dense Qwen3.8-27B text decoder.
 
-The dense model has its own opt-in TP1 route on SM100/103/107. Its exact
+The dense model has its own opt-in TP1, TP2, and TP4 routes on SM100/103/107. Its exact
 geometry and execution contract are checked independently of the MoE layouts.
 
 On the GPUs in `archs.SERVED`, Qwen3.8-Flash-Next-NVFP4 lands on
@@ -50,7 +50,7 @@ _LAYOUTS = {
 def route_dense_27b(
     model_config: ModelConfig, llm_args: TorchLlmArgs, compute_capability: Tuple[int, int]
 ) -> type:
-    """Opt-in TP1 text-only benchmark implementation for the dense 27B checkpoint."""
+    """Select the opt-in text-only implementation for the dense 27B checkpoint."""
     cfg = model_config.pretrained_config
     text = getattr(cfg, "text_config", cfg)
     mapping = model_config.mapping
@@ -78,12 +78,15 @@ def route_dense_27b(
     if compute_capability not in ((10, 0), (10, 3), (10, 7)):
         raise NoTarget("dense 27B prototype requires SM100/103/107")
     if (
-        mapping.world_size != 1
+        mapping.world_size != mapping.tp_size
         or mapping.pp_size != 1
         or mapping.cp_size != 1
         or mapping.enable_attention_dp
+        or mapping.attn_tp_size != mapping.tp_size
     ):
-        raise NoTarget("dense 27B prototype requires TP1/PP1/CP1 without attention DP")
+        raise NoTarget("dense 27B requires pure tensor parallelism for all decoder layers")
+    if text.num_key_value_heads % mapping.tp_size:
+        raise NoTarget("dense 27B requires whole KV heads on every TP rank")
     if model_config.lora_config is not None:
         raise NoTarget("dense 27B prototype has no LoRA forward")
     spec = model_config.spec_config
@@ -188,9 +191,13 @@ def route_dense_27b(
             raise NoTarget(f"dense 27B prototype does not implement {entry.quant_algo}")
         if entry.quant_algo == QuantAlgo.NVFP4 and entry.group_size != 16:
             raise NoTarget("dense 27B prototype requires NVFP4 groups of 16")
-    from .qwen3_8_27b__sm_10x__tp1.modeling import ModelingV2Qwen3827BSm10xTp1
+    if mapping.tp_size == 1:
+        from .qwen3_8_27b__sm_10x__tp1.modeling import ModelingV2Qwen3827BSm10xTp1
 
-    return ModelingV2Qwen3827BSm10xTp1
+        return ModelingV2Qwen3827BSm10xTp1
+    from .qwen3_8_27b_tp import ModelingV2Qwen3827BSm10xTp
+
+    return ModelingV2Qwen3827BSm10xTp
 
 
 def layout(mapping: Mapping) -> Optional[str]:

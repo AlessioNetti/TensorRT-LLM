@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""TP1 checkpoint operands, with explicit load-time projection concatenation.
+"""Checkpoint operands with explicit load-time projection concatenation.
 
 FP8 operands retain calibrated activation scales. Concatenating FP8 projections
 uses the same common-weight-scale requantization as the built-in Qwen mapper.
@@ -45,7 +45,7 @@ def projection_for(
         # The Qwen wrapper normalizes exclusions before selecting this target.
         # Its fused A/B name applies to both checkpoint operands here. Packed
         # QKV/Z exclusions also encode a TP loading fallback; those operands
-        # retain their checkpoint names on this TP1 path.
+        # retain their checkpoint names so the loader can pack them.
         stem, _, projection = runtime_name.rpartition(".")
         if projection in ("in_proj_a", "in_proj_b"):
             aliases.add(stem + ".in_proj_ba")
@@ -222,8 +222,13 @@ class Projection(nn.Module):
                 torch.cat(scales).to(torch.float8_e4m3fn).view(torch.uint8)
             )
             self.weight_scale = nn.Parameter(swizzled, requires_grad=False)
-            if (self.out_features, self.columns) == (34816, 5120) and (
-                torch.cuda.get_device_capability(device) in ((10, 0), (10, 3), (10, 7))
+            if (
+                len(self.names) == 2
+                and self.names[0].endswith("mlp.gate_proj")
+                and self.names[1].endswith("mlp.up_proj")
+                and self.rows[0] == self.rows[1]
+                and self.rows[0] % 64 == 0
+                and torch.cuda.get_device_capability(device) in ((10, 0), (10, 3), (10, 7))
             ):
                 half = self.out_features // 2
                 order = (

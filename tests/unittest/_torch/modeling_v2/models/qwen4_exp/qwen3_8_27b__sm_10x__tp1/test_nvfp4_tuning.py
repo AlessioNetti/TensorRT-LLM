@@ -28,7 +28,9 @@ def test_nvfp4_tuning_profile_eligibility() -> None:
     assert gate.get_valid_tactics(inputs, _profile(32, 34816, 5120)) == []
     assert gate.get_valid_tactics(inputs, _profile(512, 34816, 5120)) == []
     down = Nvfp4SplitDownRunner()
-    assert down.get_valid_tactics(inputs, _profile(16, 5120, 17408)) == [2, 4]
+    for local_k in (17408, 8704, 4352):
+        assert down.get_valid_tactics(inputs, _profile(16, 5120, local_k)) == [2, 4]
+    assert down.get_valid_tactics(inputs, _profile(16, 5120, 4352 + 64)) == []
     assert down.get_valid_tactics(inputs, _profile(128, 5120, 17408)) == []
 
 

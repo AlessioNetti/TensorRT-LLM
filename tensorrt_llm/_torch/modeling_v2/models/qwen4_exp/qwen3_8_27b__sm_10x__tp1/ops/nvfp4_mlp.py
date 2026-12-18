@@ -15,7 +15,7 @@ from tensorrt_llm._torch.autotuner import (
 )
 from tensorrt_llm._torch.utils import fp4_scale_infer_shape, next_positive_power_of_2
 
-from .nvfp4_split_down import _split_gemm
+from .nvfp4_split_down import _split_gemm, split_down_tactics
 
 
 class Nvfp4GateUpRunner(TunableRunner):
@@ -116,9 +116,10 @@ class Nvfp4SplitDownRunner(TunableRunner):
     ) -> list[int]:
         shapes = profile.get_opt_shapes()
         rows, khalf = shapes[0]
-        if not 0 < rows <= 64 or shapes[1] != (5120, 8704) or khalf != 8704:
+        n, weight_khalf = shapes[1]
+        if not 0 < rows <= 64 or weight_khalf != khalf:
             return []
-        return list(self.tactics)
+        return split_down_tactics(n, 2 * khalf)
 
     def forward(self, inputs: list[torch.Tensor], tactic: int = -1, **kwargs) -> torch.Tensor:
         return _split_gemm(*inputs, split=2 if tactic == -1 else tactic)

@@ -24,15 +24,20 @@ class Dense27BSpeculativeGDN(Qwen3NextGatedDeltaNet):
     FP8/NVFP4 operands and calibration remain independent of the drafter.
     """
 
-    def __init__(self, config: ModelConfig, block: DenseBlock) -> None:
+    def __init__(self, config: ModelConfig, block: DenseBlock, *, tp_size: int = 1) -> None:
         nn.Module.__init__(self)
         self.model_config = config
         self.layer_idx = block.index
-        self.attn_tp_size = 1
-        self.num_k_heads = self.num_k_heads_per_tp = block.hk
-        self.num_v_heads = self.num_v_heads_per_tp = block.hv
+        self.attn_tp_size = tp_size
+        self.num_k_heads = config.pretrained_config.linear_num_key_heads
+        self.num_v_heads = config.pretrained_config.linear_num_value_heads
+        self.num_k_heads_per_tp = block.hk
+        self.num_v_heads_per_tp = block.hv
         self.head_k_dim, self.head_v_dim = block.dk, block.dv
-        self.key_dim = self.key_dim_per_tp = block.hk * block.dk
+        self.key_dim = self.num_k_heads * block.dk
+        self.value_dim = self.num_v_heads * block.dv
+        self.key_dim_per_tp = block.hk * block.dk
+        self.value_dim_per_tp = block.hv * block.dv
         self.conv_dim_per_tp = block.conv_width
         self.activation = config.pretrained_config.hidden_act
         self.fused_verify = False
